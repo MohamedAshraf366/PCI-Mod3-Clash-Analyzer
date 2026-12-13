@@ -5,6 +5,7 @@ import {
   lazy,
   memo,
   Suspense,
+  useCallback,
   useDeferredValue,
   useEffect,
   useMemo,
@@ -25,6 +26,7 @@ import { useTheme } from "@/hooks/use-theme";
 import { useClashWorker } from "@/hooks/use-clash-worker";
 import { TABLE_ACCEPT, readTableFile } from "@/lib/read-table-file";
 import { readKmlFile } from "@/lib/read-kml";
+import { POLYGON_FILE_ACCEPT, readPolygonFile } from "@/lib/read-polygon";
 import type { Cell, Clash, ClashGroup } from "@/lib/mod3";
 import { ChevronDown, Github, Link2, Linkedin, Globe, Search, X } from "lucide-react";
 
@@ -36,8 +38,10 @@ import {
   parseSites,
   parseSitesChunked,
   pointInPolygon,
+  rotateSiteCells,
   sectorPolygon,
   sectorCenter,
+  siteGroupKey,
 } from "@/lib/mod3";
 
 const ClashMap = lazy(() => import("@/components/ClashMap"));
@@ -94,6 +98,11 @@ function errorTrace(error: unknown, context: Record<string, unknown> = {}): stri
 export default function HomeClient() {
   const { theme, toggleTheme } = useTheme();
   const fileRef = useRef<HTMLInputElement>(null);
+  const polygonFileRef = useRef<HTMLInputElement>(null);
+  const [polygonStatus, setPolygonStatus] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
   const [task, setTask] = useState<{
     step: string;
@@ -143,6 +152,20 @@ export default function HomeClient() {
   const [sameBandOnly, setSameBandOnly] = useState(true);
   const [ignoreSameSite, setIgnoreSameSite] = useState(true);
   const [clashedOnly, setClashedOnly] = useState(false);
+  /** Solve by rotating PCIs inside each site only — no new PCI value is introduced. */
+  const [rotationOnly, setRotationOnly] = useState(true);
+  /**
+   * Alternative-solution pass number (0 = first solver plan). "Find another
+   * solution" increments it; the worker re-rotates the cells with a different
+   * seeded order/tie-breaking under the same locks and no-new-clash rules.
+   */
+  const [planVariant, setPlanVariant] = useState(0);
+  /**
+   * Sectors locked in Step 5 ("Option" checkboxes). A locked sector's PCI never
+   * moves in the re-plan (Step 6), the after-solve map (Step 7) or exports.
+   */
+  const [lockedIds, setLockedIds] = useState<string[]>([]);
+  const [lockSearch, setLockSearch] = useState("");
   const [band, setBand] = useState("all");
   const [linkMode, setLinkMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -150,7 +173,9 @@ export default function HomeClient() {
   const [removedPairs, setRemovedPairs] = useState<string[]>([]);
   const [mapType, setMapType] = useState("roadmap");
   const [focusId, setFocusId] = useState<string | null>(null);
-  const [drawShape, setDrawShape] = useState<"polygon" | "rectangle" | "circle" | null>(null);
+  const [drawShape, setDrawShape] = useState<"polygon" | "rectangle" | "circle" | "edit" | null>(
+    null,
+  );
   const [selectionPath, setSelectionPath] = useState<[number, number][] | null>(null);
   /** Keep sites outside the drawn area visible on the map (analysis still uses the area only). */
   const [showOutside, setShowOutside] = useState(true);
@@ -213,6 +238,35 @@ export default function HomeClient() {
       hasArea ? filteredCells.filter((c) => !pointInPolygon(c.lat, c.lon, selectionPath!)) : [],
     [filteredCells, hasArea, selectionPath],
   );
+
+  // Locks belong to the loaded file: drop ids that no longer exist after a new
+  // upload, but keep them when only the area/band/site filter changes.
+  useEffect(() => {
+    setLockedIds((prev) => {
+      if (!prev.length) return prev;
+      const valid = new Set(allCells.map((c) => c.id));
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [allCells]);
+
+  const lockedSet = useMemo(() => new Set(lockedIds), [lockedIds]);
+
+  const toggleLock = useCallback((id: string, isLocked: boolean) => {
+    setLockedIds((prev) => (isLocked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)));
+  }, []);
+
+  /** Step 5 rows: every in-scope sector, narrowed by the lock search box. */
+  const lockRows = useMemo(() => {
+    const q = lockSearch.trim().toLowerCase();
+    if (!q) return cells;
+    return cells.filter(
+      (c) =>
+        c.site.toLowerCase().includes(q) ||
+        c.cellName.toLowerCase().includes(q) ||
+        c.band.toLowerCase().includes(q),
+    );
+  }, [cells, lockSearch]);
 
   const dRadius = useDeferredValue(radius);
   const dBeamwidth = useDeferredValue(beamwidth);
@@ -301,6 +355,8 @@ export default function HomeClient() {
   }, [cells, clashedOnly, clashedIds, showOutside, outsideCells]);
 
   const [reasonsOpen, setReasonsOpen] = useState(false);
+  /** Step 7 manual-rotation table: collapsible and open by default. */
+  const [manualRotateOpen, setManualRotateOpen] = useState(true);
 
   // Header is sticky in normal flow — no manual height offset needed.
 
@@ -315,6 +371,9 @@ export default function HomeClient() {
       tileM: dTileM,
       addedPairs,
       removedPairs,
+      rotationOnly,
+      lockedIds,
+      planVariant,
     }),
     [
       dRadius,
@@ -326,14 +385,18 @@ export default function HomeClient() {
       dTileM,
       addedPairs,
       removedPairs,
+      rotationOnly,
+      lockedIds,
+      planVariant,
     ],
   );
 
   /**
-   * Prefer same-site rotations, then assign safe LTE PCI values for unresolved
-   * clashes. Runs on the background worker — suggestPciPlan rebuilds the same
-   * expensive geometry graph as the main scan, which used to risk Chrome's
-   * "Page Unresponsive" dialog on larger files when it ran on the UI thread.
+   * Rotate PCIs inside each site (the default), or — when that switch is off —
+   * also assign safe LTE PCI values for clashes a rotation cannot clear. Runs on
+   * the background worker: suggestPciPlan rebuilds the same expensive geometry
+   * graph as the main scan, which used to risk Chrome's "Page Unresponsive"
+   * dialog on larger files when it ran on the UI thread.
    */
   const [replanResult, setReplanResult] = useState<{
     suggestions: import("@/lib/clash-worker").ReplanSuggestion[];
@@ -346,7 +409,7 @@ export default function HomeClient() {
   useEffect(() => {
     let cancelled = false;
     setReplanning(true);
-    runReplan(cells, clashes, analyzeOpts).then((res) => {
+    runReplan(cells, analyzeOpts).then((res) => {
       if (cancelled) return;
       setReplanResult(res);
       setReplanning(false);
@@ -354,18 +417,83 @@ export default function HomeClient() {
     return () => {
       cancelled = true;
     };
-  }, [cells, clashes, analyzeOpts, runReplan]);
+  }, [cells, analyzeOpts, runReplan]);
 
-  const { suggestions, resolvedCells, resolvedClashes, resolvedGroups } = replanResult;
+  const {
+    suggestions,
+    resolvedCells: planCells,
+    resolvedClashes: planClashes,
+    resolvedGroups: planGroups,
+  } = replanResult;
+
+  /**
+   * Step 7 manual site rotation: clicking a site's Rotate button cycles its
+   * unlocked sectors' PCIs by one step (see rotateSiteCells), then the Mod3
+   * clashes/groups are recalculated for the rotated plan. Any new solver run
+   * (option or lock change) discards the manual rotation.
+   */
+  const [manualPlan, setManualPlan] = useState<{
+    cells: Cell[];
+    clashes: Clash[];
+    groups: ClashGroup[];
+  } | null>(null);
+  const [rotatingSite, setRotatingSite] = useState<string | null>(null);
+
+  useEffect(() => {
+    setManualPlan(null);
+  }, [replanResult]);
+
+  const resolvedCells = manualPlan?.cells ?? planCells;
+  const resolvedClashes = manualPlan?.clashes ?? planClashes;
+  const resolvedGroups = manualPlan?.groups ?? planGroups;
+
+  const rotateSiteByKey = (groupKey: string) => {
+    const next = rotateSiteCells(resolvedCells, groupKey, lockedIds);
+    if (!next) return;
+    setRotatingSite(groupKey);
+    runAnalyze(next, analyzeOpts)
+      .then((res) => setManualPlan({ cells: next, clashes: res.clashes, groups: res.groups }))
+      .catch(() => undefined)
+      .finally(() => setRotatingSite(null));
+  };
+
+  /**
+   * Sites listed in Step 7 for manual rotation. Rows keep the file order of
+   * their first sector and are NEVER re-sorted, so rotating a site updates its
+   * PCIs/status in place without the row jumping to a different position.
+   */
+  const step7Sites = useMemo(() => {
+    const clashingKeys = new Set<string>();
+    for (const c of resolvedClashes) {
+      clashingKeys.add(siteGroupKey(c.a));
+      clashingKeys.add(siteGroupKey(c.b));
+    }
+    const byKey = new Map<
+      string,
+      { key: string; site: string; bands: string[]; cells: Cell[]; movable: number }
+    >();
+    for (const c of resolvedCells) {
+      const key = siteGroupKey(c);
+      let row = byKey.get(key);
+      if (!row) {
+        row = { key, site: c.site, bands: [], cells: [], movable: 0 };
+        byKey.set(key, row);
+      }
+      row.cells.push(c);
+      if (!row.bands.includes(c.band)) row.bands.push(c.band);
+      if (!lockedSet.has(c.id)) row.movable++;
+    }
+    return [...byKey.values()].map((r) => ({ ...r, clashing: clashingKeys.has(r.key) }));
+  }, [resolvedCells, resolvedClashes, lockedSet]);
 
   /** Why each surviving clash couldn't be cleared by same-site PCI rotation. */
   const unresolvedReasons = useMemo(
     () =>
       resolvedClashes.map((c) => ({
         clash: c,
-        reason: explainUnresolvedClash(c, resolvedCells),
+        reason: explainUnresolvedClash(c, resolvedCells, rotationOnly, lockedIds),
       })),
-    [resolvedClashes, resolvedCells],
+    [resolvedClashes, resolvedCells, rotationOnly, lockedIds],
   );
 
   const recomputing =
@@ -445,9 +573,7 @@ export default function HomeClient() {
             const dLon = Math.abs(c.lon - kmlCell.lon);
             return dLat < 0.001 && dLon < 0.001;
           });
-          return nearest
-            ? { ...nearest, pci: kmlCell.pci, mod3: kmlCell.mod3 }
-            : kmlCell;
+          return nearest ? { ...nearest, pci: kmlCell.pci, mod3: kmlCell.mod3 } : kmlCell;
         });
         // Also keep existing cells not matched by KML
         const kmlIds = new Set(res.cells.map((c) => c.id));
@@ -472,6 +598,40 @@ export default function HomeClient() {
       }
     } catch (e) {
       setFileError(e instanceof Error ? e.message : "Failed to read KML/KMZ.");
+    }
+  };
+
+  /**
+   * Upload a KML/KMZ polygon as the analysis area. The parsed ring becomes the
+   * selection path, so it behaves exactly like a pen/square/circle drawing:
+   * only cells inside are analysed and "Clear area" removes it.
+   */
+  const handlePolygonUpload = async (file?: File | null) => {
+    if (!file) return;
+    setPolygonStatus({ kind: "ok", text: `Reading polygon from ${file.name}…` });
+    try {
+      const { polygons, errors } = await readPolygonFile(file);
+      const ring = polygons[0];
+      if (!ring) {
+        setPolygonStatus({
+          kind: "error",
+          text: errors[0] ?? "No polygon found in this file.",
+        });
+        return;
+      }
+      setSelectionPath(ring);
+      setDrawShape(null);
+      setPolygonStatus({
+        kind: "ok",
+        text: `Loaded polygon from ${file.name} (${ring.length} points${
+          polygons.length > 1 ? `, largest of ${polygons.length} polygons` : ""
+        }). It is now the analysis area, same as a drawn shape.`,
+      });
+    } catch (e) {
+      setPolygonStatus({
+        kind: "error",
+        text: e instanceof Error ? e.message : "Failed to read the polygon file.",
+      });
     }
   };
 
@@ -1136,7 +1296,7 @@ export default function HomeClient() {
                   <Button variant="outline" size="sm" onClick={downloadTemplate}>
                     Download template
                   </Button>
-                  
+
                   <Button variant="ghost" size="sm" onClick={() => setRaw(SAMPLE_CSV)}>
                     Load sample
                   </Button>
@@ -1292,11 +1452,48 @@ export default function HomeClient() {
                             : "Circle"}
                       </Button>
                     ))}
+                    {selectionPath && selectionPath.length > 2 && (
+                      <Button
+                        size="sm"
+                        variant={drawShape === "edit" ? "default" : "outline"}
+                        onClick={() => setDrawShape(drawShape === "edit" ? null : "edit")}
+                        title="Drag polygon points to move them, click an edge handle to add a point, right-click a point to delete it"
+                      >
+                        Edit polygon
+                      </Button>
+                    )}
                     {selectionPath && (
-                      <Button size="sm" variant="ghost" onClick={() => setSelectionPath(null)}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setSelectionPath(null);
+                          setPolygonStatus(null);
+                          setDrawShape(null);
+                        }}
+                      >
                         Clear area
                       </Button>
                     )}
+                    <input
+                      ref={polygonFileRef}
+                      type="file"
+                      accept={POLYGON_FILE_ACCEPT}
+                      className="sr-only"
+                      aria-label="Upload a KML or KMZ polygon area"
+                      onChange={(e) => {
+                        void handlePolygonUpload(e.target.files?.[0]);
+                        e.target.value = "";
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => polygonFileRef.current?.click()}
+                      title="Upload a polygon saved from Google Earth (.kml / .kmz) and use it as the analysis area, with the same effect as drawing it"
+                    >
+                      Upload polygon (KML/KMZ)
+                    </Button>
                   </div>
                   <div className="flex items-center gap-2">
                     <Switch
@@ -1309,12 +1506,26 @@ export default function HomeClient() {
                     </Label>
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    {selectionPath
-                      ? `Area active — only the ${cells.length} cells inside are analysed.`
-                      : drawShape === "polygon"
-                        ? "Click to drop points, then click the first point again, double-click, or press Enter to close. Backspace undoes a point, Esc cancels."
-                        : "Draw a closed shape on the map; everything outside it is excluded from the Mod3 analysis."}
+                    {drawShape === "edit"
+                      ? "Editing: drag points to move them, click a small edge handle to add a point, right-click a point to delete it. Press Esc or Edit polygon again to finish — the analysis area updates immediately."
+                      : selectionPath
+                        ? `Area active — only the ${cells.length} cells inside are analysed.`
+                        : drawShape === "polygon"
+                          ? "Click to drop points, then click the first point again, double-click, or press Enter to close. Backspace undoes a point, Esc cancels."
+                          : "Draw a closed shape on the map, or upload a KML/KMZ polygon above; everything outside it is excluded from the Mod3 analysis."}
                   </p>
+                  {polygonStatus && (
+                    <p
+                      aria-live="polite"
+                      className={`text-xs ${
+                        polygonStatus.kind === "error"
+                          ? "text-destructive"
+                          : "text-muted-foreground"
+                      }`}
+                    >
+                      {polygonStatus.text}
+                    </p>
+                  )}
                 </div>
               </div>
             </Step>
@@ -1446,6 +1657,20 @@ export default function HomeClient() {
                   />
                 </div>
                 <div className="flex items-center justify-between">
+                  <Label htmlFor="rotateonly" className="text-sm font-normal">
+                    Solve by rotating PCIs inside each site
+                    <span className="block text-xs text-muted-foreground">
+                      Only re-deals the PCIs a site already uses between its sectors — no new PCI
+                      value is introduced. Turn off to also allow fresh 0–503 PCIs.
+                    </span>
+                  </Label>
+                  <Switch
+                    id="rotateonly"
+                    checked={rotationOnly}
+                    onCheckedChange={setRotationOnly}
+                  />
+                </div>
+                <div className="flex items-center justify-between">
                   <Label htmlFor="clashedonly" className="text-sm font-normal">
                     Show only cells with a Mod3 clash
                   </Label>
@@ -1558,8 +1783,8 @@ export default function HomeClient() {
               <div className="flex min-h-[34px] items-center">
                 <p className="w-full rounded-lg border border-transparent px-3 py-1.5 text-xs text-muted-foreground">
                   {linkMode
-                    ? "Link mode active — use the floating panel on the top-right of the map."
-                    : "Hover a link line for details · click it to delete (deleted links leave the analysis)."}
+                    ? "Link mode active — use the floating panel on the top-right of the map. A link marks sectors as interfering; the Step 6 re-plan then tries to separate them."
+                    : "Hover a link line for details · click it to delete (deleted links leave the analysis). Manual links are constraints for the re-plan, not a PCI change by themselves."}
                 </p>
               </div>
             </div>
@@ -1639,6 +1864,13 @@ export default function HomeClient() {
                           {selectedIds.length}
                         </span>
                       </div>
+                      {selectedIds.length >= 4 && (
+                        <p className="rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-[11px] leading-tight text-foreground">
+                          Linking {selectedIds.length} sectors creates every pairwise link. With
+                          only three Mod3 values, at least one of those links must remain in the
+                          re-plan.
+                        </p>
+                      )}
                     </>
                   )}
                 </div>
@@ -1663,6 +1895,14 @@ export default function HomeClient() {
                         setSelectionPath(p);
                         setDrawShape(null);
                       }}
+                      onSelectionEdited={(p) => {
+                        setSelectionPath(p);
+                        setPolygonStatus({
+                          kind: "ok",
+                          text: "Polygon modified — analysis area updated.",
+                        });
+                      }}
+                      onEditDone={() => setDrawShape(null)}
                       degrees={degrees}
                       linkWidth={linkWidth}
                       glow={glow}
@@ -1880,17 +2120,188 @@ export default function HomeClient() {
 
             <div className="space-y-2">
               <h2 className="text-base font-semibold tracking-tight">
-                Step 5 · Suggested PCI re-plan
+                Step 5 · Lock sectors from PCI rotation
               </h2>
               <p className="text-xs text-muted-foreground">
-                Existing same-site PCI rotations are preferred. When rotation cannot clear a clash,
-                the solver assigns a safe PCI from 0–503 after checking every detected neighbour
-                relation.
+                Tick <strong>Option</strong> for every sector whose PCI must not move. A locked
+                sector keeps its PCI in the Step 6 re-plan, the Step 7 after-solve map and all
+                exports — the solver rotates or re-assigns only unlocked sectors and treats locked
+                ones as fixed neighbours.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id="lock-search"
+                  value={lockSearch}
+                  onChange={(e) => setLockSearch(e.target.value)}
+                  placeholder="Search NAME / TX_ID / band…"
+                  className="h-8 w-56"
+                  aria-label="Search sectors to lock"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    setLockedIds((prev) => [...new Set([...prev, ...lockRows.map((c) => c.id)])])
+                  }
+                  disabled={!lockRows.length}
+                >
+                  Lock all visible
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setLockedIds([])}
+                  disabled={!lockedIds.length}
+                >
+                  Unlock all
+                </Button>
+                <Badge variant={lockedIds.length ? "default" : "secondary"}>
+                  {lockedIds.length} of {cells.length} sectors locked
+                </Badge>
+              </div>
+
+              <div
+                className="panel max-h-[420px] overflow-auto focus-visible:ring-2 focus-visible:ring-ring"
+                tabIndex={0}
+                role="region"
+                aria-label="Sectors that can be locked from PCI rotation"
+              >
+                <table className="w-full text-sm" aria-label="Lock sectors from PCI rotation">
+                  <caption className="sr-only">
+                    Every sector with NAME and TX_ID; tick Option to freeze its PCI during the
+                    re-plan
+                  </caption>
+                  <thead className="sticky top-0 z-10 bg-surface-2 text-xs uppercase tracking-wide text-muted-foreground shadow-[0_1px_0_0_hsl(var(--border))]">
+                    <tr>
+                      <th scope="col" className="p-2 text-left">
+                        NAME
+                      </th>
+                      <th scope="col" className="p-2 text-center">
+                        Option
+                      </th>
+                      <th scope="col" className="p-2 text-left">
+                        TX_ID
+                      </th>
+                      <th scope="col" className="p-2 text-left">
+                        Band
+                      </th>
+                      <th scope="col" className="p-2 text-left">
+                        PCI
+                      </th>
+                      <th scope="col" className="p-2 text-left">
+                        Mod3
+                      </th>
+                      <th scope="col" className="p-2 text-left">
+                        Status
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lockRows.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="p-4 text-center text-muted-foreground">
+                          {cells.length
+                            ? "No sector matches the search."
+                            : "Load a site table first — every sector will be listed here."}
+                        </td>
+                      </tr>
+                    )}
+                    {lockRows.slice(0, 2000).map((c) => {
+                      const isLocked = lockedSet.has(c.id);
+                      return (
+                        <tr
+                          key={c.id}
+                          className={`border-t border-border/70 transition-colors ${
+                            isLocked ? "bg-primary/5" : "hover:bg-surface-2/50"
+                          }`}
+                        >
+                          <td className="p-2 font-medium">{c.site}</td>
+                          <td className="p-2 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isLocked}
+                              onChange={(e) => toggleLock(c.id, e.target.checked)}
+                              aria-label={`Lock ${c.cellName} from PCI rotation`}
+                              title={
+                                isLocked
+                                  ? "Locked — PCI cannot move in the re-plan"
+                                  : "Tick to lock this sector's PCI"
+                              }
+                              className="h-4 w-4 cursor-pointer align-middle accent-primary"
+                            />
+                          </td>
+                          <td className="p-2">{c.cellName}</td>
+                          <td className="p-2">{c.band}</td>
+                          <td className="p-2">{c.pci}</td>
+                          <td className="p-2">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span
+                                aria-hidden="true"
+                                className="h-3 w-3 rounded-sm"
+                                style={{ background: MOD3_COLORS[c.mod3] }}
+                              />
+                              {c.mod3}
+                            </span>
+                          </td>
+                          <td className="p-2">
+                            {isLocked ? (
+                              <Badge variant="default">Locked</Badge>
+                            ) : clashedIds.has(c.id) ? (
+                              <Badge variant="destructive">Clashing</Badge>
+                            ) : (
+                              <span className="text-xs text-muted-foreground">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {lockRows.length > 2000 && (
+                <p className="text-xs text-muted-foreground">
+                  Showing the first 2,000 of {lockRows.length} sectors — use the search box to reach
+                  the rest. “Lock all visible” always applies to the full filtered list.
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <h2 className="text-base font-semibold tracking-tight">
+                Step 6 · Suggested PCI re-plan
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                {rotationOnly
+                  ? "The solver rotates PCIs inside each site only: every site keeps exactly the PCI values it already uses, re-dealt between its sectors. No new PCI value is introduced, and a rotation is accepted only after checking every detected neighbour relation."
+                  : "Same-site PCI rotations are preferred. When rotation cannot clear a clash, the solver assigns a safe PCI from 0–503 after checking every detected neighbour relation."}
+                {lockedIds.length > 0 &&
+                  ` Sectors locked in Step 5 (${lockedIds.length}) are never moved — their PCI stays fixed and they are treated as fixed neighbours.`}
+                {planVariant > 0 &&
+                  ` Showing alternative solution #${planVariant + 1}: the cells were re-rotated with a different solver order/tie-breaking, under exactly the same rules.`}
               </p>
               <div className="flex flex-wrap items-center gap-2 pb-1">
                 <Button size="sm" onClick={exportPlan} disabled={!suggestions.length}>
                   PCI plan after resolve Mod3 clash CSV
                 </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setPlanVariant((v) => v + 1)}
+                  disabled={!clashes.length || replanning}
+                  title="Re-run the solver with a different rotation order/tie-breaking to find another valid re-plan (same locks, rotation-only and no-new-Mod3-clash rules)"
+                >
+                  {replanning && planVariant > 0
+                    ? "Finding another solution…"
+                    : "Find another solution"}
+                </Button>
+                {planVariant > 0 && (
+                  <>
+                    <Badge variant="secondary">Alternative solution #{planVariant + 1}</Badge>
+                    <Button size="sm" variant="ghost" onClick={() => setPlanVariant(0)}>
+                      Back to first solution
+                    </Button>
+                  </>
+                )}
                 <Button
                   variant="outline"
                   size="sm"
@@ -1957,55 +2368,64 @@ export default function HomeClient() {
                     </tr>
                   </thead>
                   <tbody>
-                    {suggestions.length === 0 && (
+                    {suggestions.filter((s) => !lockedSet.has(s.cell.id)).length === 0 && (
                       <tr>
                         <td colSpan={7} className="p-4 text-center text-muted-foreground">
                           {clashes.length
-                            ? "No lower-conflict PCI assignment is available with the current neighbour constraints."
+                            ? lockedIds.length
+                              ? "No lower-conflict PCI assignment is available for the unlocked sectors with the current neighbour constraints (locked sectors from Step 5 never move)."
+                              : "No lower-conflict PCI assignment is available with the current neighbour constraints."
                             : "Nothing to re-plan — no Mod3 clashes with the current settings."}
                         </td>
                       </tr>
                     )}
-                    {suggestions.map((s) => (
-                      <tr
-                        key={s.cell.id}
-                        tabIndex={0}
-                        onClick={() => setFocusId(s.cell.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            setFocusId(s.cell.id);
-                          }
-                        }}
-                        className="cursor-pointer border-t border-border/70 transition-colors hover:bg-surface-2/50"
-                      >
-                        <th scope="row" className="p-2 text-left font-medium">
-                          {s.cell.site}
-                        </th>
-                        <td className="p-2">{s.cell.cellName}</td>
-                        <td className="p-2">{s.cell.band}</td>
-                        <td className="p-2">{s.oldPci}</td>
-                        <td className="p-2 font-semibold text-destructive">{s.newPci ?? "—"}</td>
-                        <td className="p-2">
-                          {s.oldMod3} → {s.newMod3 ?? "—"}
-                        </td>
-                        <td className="p-2 text-xs text-muted-foreground">
-                          {s.conflictsWith.join(", ")}
-                        </td>
-                      </tr>
-                    ))}
+                    {suggestions
+                      .filter((s) => !lockedSet.has(s.cell.id))
+                      .map((s) => (
+                        <tr
+                          key={s.cell.id}
+                          tabIndex={0}
+                          onClick={() => setFocusId(s.cell.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setFocusId(s.cell.id);
+                            }
+                          }}
+                          className="cursor-pointer border-t border-border/70 transition-colors hover:bg-surface-2/50"
+                        >
+                          <th scope="row" className="p-2 text-left font-medium">
+                            {s.cell.site}
+                          </th>
+                          <td className="p-2">{s.cell.cellName}</td>
+                          <td className="p-2">{s.cell.band}</td>
+                          <td className="p-2">{s.oldPci}</td>
+                          <td className="p-2 font-semibold text-destructive">{s.newPci ?? "—"}</td>
+                          <td className="p-2">
+                            {s.oldMod3} → {s.newMod3 ?? "—"}
+                          </td>
+                          <td className="p-2 text-xs text-muted-foreground">
+                            {s.conflictsWith.join(", ")}
+                          </td>
+                        </tr>
+                      ))}
                   </tbody>
                 </table>
               </div>
             </div>
             <div className="space-y-2">
               <h2 className="text-base font-semibold tracking-tight">
-                Step 6 · Map after Mod3 clash solve
+                Step 7 · Map after Mod3 clash solve
               </h2>
               <p className="text-xs text-muted-foreground">
-                The same sectors re-drawn with the new PCI / Mod3 from Step 5 — {changedCount}{" "}
+                The same sectors re-drawn with the new PCI / Mod3 from Step 6 — {changedCount}{" "}
                 sector(s) changed, {resolvedClashes.length} clash pair(s) remaining (was{" "}
-                {clashes.length}).
+                {clashes.length}).{" "}
+                {manualPlan
+                  ? "Clashes were recalculated after your manual site rotation below."
+                  : "Every remaining pair was already clashing before the solve; the plan never creates a new Mod3 clash."}
+                {lockedIds.length > 0 &&
+                  ` ${lockedIds.length} locked sector(s) from Step 5 keep their original PCI.`}
               </p>
               <MapSearch id="resolved-map-search" onSearch={findAndFocus} />
 
@@ -2035,6 +2455,124 @@ export default function HomeClient() {
                 ))}
               </div>
 
+              <Collapsible
+                open={manualRotateOpen}
+                onOpenChange={setManualRotateOpen}
+                className="space-y-2 rounded-lg border border-border/70 p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CollapsibleTrigger asChild>
+                    <Button variant="ghost" size="sm" className="gap-1.5 px-1">
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 transition-transform ${manualRotateOpen ? "rotate-180" : ""}`}
+                        aria-hidden="true"
+                      />
+                      <span className="text-sm font-semibold tracking-tight">
+                        Rotate a site manually
+                      </span>
+                    </Button>
+                  </CollapsibleTrigger>
+                  {manualPlan && (
+                    <Button size="sm" variant="ghost" onClick={() => setManualPlan(null)}>
+                      Reset to solver plan
+                    </Button>
+                  )}
+                </div>
+                <CollapsibleContent className="mt-2">
+                  <div className="space-y-2">
+                    <p className="text-xs text-muted-foreground">
+                      Click <strong>Rotate</strong> to cycle the PCIs of that site&apos;s unlocked
+                      sectors by one step (each sector takes the next sector&apos;s PCI). Sectors
+                      locked in Step 5 keep their PCI. After every rotation the Mod3 clashes and
+                      groups are recalculated and the map above updates — manual rotation can also
+                      create a new clash, so rotate again or reset if the count goes up. Site rows
+                      keep a fixed order; only their PCIs and status update in place.
+                    </p>
+                    <div
+                      className="panel"
+                      role="region"
+                      aria-label="Sites that can be rotated manually"
+                    >
+                      <table className="w-full text-sm" aria-label="Manual site rotation">
+                        <thead className="sticky top-0 z-10 bg-surface-2 text-xs uppercase tracking-wide text-muted-foreground shadow-[0_1px_0_0_hsl(var(--border))]">
+                          <tr>
+                            <th scope="col" className="p-2 text-left">
+                              Site name
+                            </th>
+                            <th scope="col" className="p-2 text-left">
+                              Sectors · Band
+                            </th>
+                            <th scope="col" className="p-2 text-left">
+                              Current PCIs
+                            </th>
+                            <th scope="col" className="p-2 text-left">
+                              Status
+                            </th>
+                            <th scope="col" className="p-2 text-right">
+                              Rotate
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {step7Sites.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="p-4 text-center text-muted-foreground">
+                                Load a site table first — every site will be listed here.
+                              </td>
+                            </tr>
+                          )}
+                          {step7Sites.map((row) => (
+                            <tr
+                              key={row.key}
+                              className="border-t border-border/70 transition-colors hover:bg-surface-2/50"
+                            >
+                              <td className="p-2 font-medium">{row.site}</td>
+                              <td className="p-2 text-xs text-muted-foreground">
+                                {row.cells.length} · {row.bands.join(", ")}
+                              </td>
+                              <td className="p-2 text-xs">
+                                {row.cells.map((c) => `${c.cellName}=${c.pci}`).join(" · ")}
+                              </td>
+                              <td className="p-2">
+                                {row.clashing ? (
+                                  <Badge variant="destructive">Clashing</Badge>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">Clear</span>
+                                )}
+                              </td>
+                              <td className="p-2 text-right">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => rotateSiteByKey(row.key)}
+                                  disabled={row.movable < 2 || rotatingSite !== null}
+                                  title={
+                                    row.movable < 2
+                                      ? "Fewer than two unlocked sectors — this site cannot rotate"
+                                      : "Cycle this site's unlocked sectors' PCIs by one step, then recalculate Mod3 clashes"
+                                  }
+                                >
+                                  {rotatingSite === row.key ? "Rotating…" : "Rotate"}
+                                </Button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {manualPlan && (
+                      <p aria-live="polite" className="text-xs text-muted-foreground">
+                        Manual rotation applied — Mod3 clashes recalculated:{" "}
+                        <strong className="text-foreground">
+                          {resolvedClashes.length} pair(s) remain
+                        </strong>
+                        . “Download full file after Mod3 solve” exports this rotated plan.
+                      </p>
+                    )}
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+
               <div className="flex flex-wrap items-center gap-2">
                 <Badge variant={resolvedClashes.length ? "destructive" : "secondary"}>
                   {resolvedClashes.length
@@ -2044,9 +2582,31 @@ export default function HomeClient() {
                 <Button size="sm" onClick={exportResolvedTable} disabled={!resolvedCells.length}>
                   Download full file after Mod3 solve
                 </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setPlanVariant((v) => v + 1)}
+                  disabled={!clashes.length || replanning}
+                  title="Re-run the solver with a different rotation order/tie-breaking to find another valid re-plan (same locks, rotation-only and no-new-Mod3-clash rules)"
+                >
+                  {replanning && planVariant > 0
+                    ? "Finding another solution…"
+                    : "Find another solution"}
+                </Button>
+                {planVariant > 0 && (
+                  <>
+                    <Badge variant="secondary">Alternative solution #{planVariant + 1}</Badge>
+                    <Button size="sm" variant="ghost" onClick={() => setPlanVariant(0)}>
+                      Back to first solution
+                    </Button>
+                  </>
+                )}
                 <span className="text-xs text-muted-foreground">
                   Same template columns as your uploaded data, for all {resolvedCells.length} cells
-                  in scope, with PCI values rotated only within their original site.
+                  in scope, with PCIs{" "}
+                  {rotationOnly
+                    ? "rotated inside each site (no new PCI value introduced)."
+                    : "re-planned (same-site rotations first, then safe 0–503 values)."}
                 </span>
               </div>
 
@@ -2063,9 +2623,9 @@ export default function HomeClient() {
                   <CollapsibleContent className="mt-2">
                     <div className="panel max-h-64 space-y-2 overflow-y-auto p-3 text-xs">
                       <p className="text-muted-foreground">
-                        The re-plan only rotates PCI values already used on the same site — it never
-                        assigns a brand-new PCI. That&apos;s what keeps it safe, but it also means
-                        some clashes structurally can&apos;t be cleared:
+                        {rotationOnly
+                          ? "The re-plan rotates PCIs inside each site only, always re-checking every detected neighbour relation. It only ever removes existing clashes — a change that would make any other pair clash is rejected, so no new Mod3 clash can appear. A link can survive when no rotation of the site clears it — for example when four or more mutually linked sectors are all on the same Mod3 (only three Mod3 values exist, so at least one link must remain), or when a clashing site has a single sector:"
+                          : "The re-plan tries same-site PCI rotations, safe PCIs from the 0–503 range and two-sector PCI swaps, always re-checking every detected neighbour relation. It only ever removes existing clashes — a change that would make any other pair clash is rejected, so no new Mod3 clash can appear. A link can still survive when clearing it would require creating such a clash — for example when four or more mutually linked sectors are all on the same Mod3 (only three Mod3 values exist, so at least one link must remain):"}
                       </p>
                       <ul className="space-y-1.5">
                         {unresolvedReasons.map(({ clash, reason }) => (

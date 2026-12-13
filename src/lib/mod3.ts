@@ -405,6 +405,41 @@ function sharedAreaGroups(
       }
   });
 
+  /**
+   * The clash *relation* must be a property of the geometry, never of the current
+   * plan. Above, `pairs` is filled from Mod3 groups only, so a pair of sectors
+   * whose footprints overlap is reported as "facing" only while both cells happen
+   * to share a Mod3. That let a re-plan create a clash the solver could not see:
+   * the pair was absent from `relationPairs` before the change, then became a
+   * clash afterwards. Record every footprint-sharing pair here regardless of
+   * Mod3 so `relate()` is stable; `analyzeClashes` still filters by Mod3 itself,
+   * so the reported clash list for the current state is unchanged.
+   */
+  tiles.forEach((set, tileKey) => {
+    if (set.size < 2) return;
+    const idxs = [...set].sort((x, y) => x - y);
+    for (let x = 0; x < idxs.length; x++)
+      for (let y = x + 1; y < idxs.length; y++) {
+        const i = idxs[x];
+        const j = idxs[y];
+        if (cells[i].mod3 === cells[j].mod3) continue; // already recorded above
+        const key = pairKey(cells[i].id, cells[j].id);
+        const prev = pairs.get(key);
+        if (!prev) {
+          pairs.set(key, {
+            members: [cells[i].cellName, cells[j].cellName],
+            tileKeys: [tileKey],
+            tileCount: 1,
+            areaM2: tileArea,
+          });
+        } else {
+          prev.tileKeys.push(tileKey);
+          prev.tileCount = prev.tileKeys.length;
+          prev.areaM2 = prev.tileCount * tileArea;
+        }
+      }
+  });
+
   return {
     pairs,
     groups: groups.sort((a, b) => b.members.length - a.members.length || b.areaM2 - a.areaM2),
@@ -459,6 +494,26 @@ export type ClashOptions = {
   tileM?: number;
   /** Ignore relations between two cells belonging to the same site (default true). */
   ignoreSameSite?: boolean;
+  /**
+   * Re-plan by rotating PCIs **inside each site only** (default true). Every site
+   * keeps exactly the PCI values it already uses, they are just re-dealt between
+   * its sectors. Set to false to also allow fresh PCIs from the 0–503 range.
+   */
+  rotationOnly?: boolean;
+  /**
+   * Alternative-solution search pass ("Find another solution"): 0 is the default
+   * deterministic plan; each higher value re-runs the same solver with a different
+   * seeded site order and tie-breaking, which can land on a different clash-free
+   * local optimum. All other rules (rotation-only, locks, no new Mod3 clash) still apply.
+   */
+  planVariant?: number;
+  /**
+   * Cell ids locked by the user (Step 5 "Option" checkboxes). A locked sector's
+   * PCI never moves in the re-plan — no rotation, assignment or swap may touch it —
+   * but it still counts as a fixed neighbour/obstacle when other sectors are scored.
+   * Clash detection itself is unaffected.
+   */
+  lockedIds?: string[];
   /** Manually drawn links (pairKey) — always included. */
   addedPairs?: string[];
   /** Manually deleted links (pairKey) — always excluded. */
@@ -687,20 +742,83 @@ export function relationPairs(cells: Cell[], opts: ClashOptions): { a: string; b
   return out;
 }
 
+/** Physical-site grouping key used for same-site PCI rotation. */
+export function siteGroupKey(c: Cell): string {
+  const k = `${c.lnbts || c.mrbts || c.site || ""}`.trim();
+  return k || `@${c.lat.toFixed(5)},${c.lon.toFixed(5)}`;
+}
+
 /**
- * Iterative PCI re-plan. Existing same-site PCI rotations are preferred; when
- * rotations cannot reduce the remaining conflicts, a free PCI in the LTE
- * 0–503 range is assigned to the most constrained sector.
+ * Manually rotate one site's PCIs by one step (Step 7 "Rotate" button): every
+ * unlocked sector of the site takes the PCI of the next unlocked sector, cyclically.
+ * Locked sectors (Step 5) keep their PCI and are skipped. Returns a new cell list,
+ * or null when the site has fewer than two unlocked sectors to rotate.
+ */
+export function rotateSiteCells(
+  cells: Cell[],
+  groupKey: string,
+  lockedIds: string[] = [],
+): Cell[] | null {
+  const locked = new Set(lockedIds);
+  const movable = cells.filter((c) => siteGroupKey(c) === groupKey && !locked.has(c.id));
+  if (movable.length < 2) return null;
+  const nextPci = new Map(
+    movable.map((c, i) => [c.id, movable[(i + 1) % movable.length].pci] as const),
+  );
+  return cells.map((c) => {
+    const pci = nextPci.get(c.id);
+    return pci == null ? c : { ...c, pci, mod3: ((pci % 3) + 3) % 3 };
+  });
+}
+
+/**
+ * Iterative PCI re-plan.
+ *
+ * By default (`opts.rotationOnly !== false`) this is a pure **same-site PCI
+ * rotation**: the PCI values of a site are re-dealt between its sectors, so the
+ * network keeps exactly the PCI values it already had — nothing is renumbered,
+ * and a clash can only be cleared by moving an existing PCI to another sector of
+ * the same site.
+ *
+ * With `rotationOnly: false` the plan additionally tries a free PCI in the LTE
+ * 0–503 range for sites a rotation cannot fix, still checked against every
+ * neighbour relation so no new Mod 3 clash is created.
+ *
+ * Sectors listed in `opts.lockedIds` are frozen: their PCI never changes in any
+ * pass, but they still act as fixed neighbours when other sectors are scored.
+ *
+ * When `opts` is supplied the neighbour graph (including manually linked pairs)
+ * comes from `relationPairs`, so the `clashes` argument is only a seed: it may
+ * be empty or describe an older network state without hiding any real conflict.
  */
 export function suggestPciPlan(
   cells: Cell[],
   clashes: Clash[],
   opts?: ClashOptions,
 ): PciSuggestion[] {
-  if (!clashes.length) return [];
-
   const byId = new Map(cells.map((c) => [c.id, { ...c }]));
   const original = new Map(cells.map((c) => [c.id, { pci: c.pci, mod3: c.mod3 }]));
+  /** User-locked sectors: their PCI is frozen in every pass below. */
+  const locked = new Set(opts?.lockedIds ?? []);
+  /**
+   * Alternative-solution variant: 0 = default pass. Higher variants shuffle the
+   * site worklist order (seeded, so results are reproducible) and prefer later
+   * equal-best candidates, exploring a different local optimum with the same rules.
+   */
+  const variant = Math.max(0, Math.floor(opts?.planVariant ?? 0) || 0);
+  let rngState = (0x9e3779b9 ^ Math.imul(variant + 1, 2654435761)) >>> 0;
+  const rand = () => {
+    rngState = (Math.imul(rngState, 1664525) + 1013904223) >>> 0;
+    return rngState / 2 ** 32;
+  };
+  const shuffled = <T>(arr: T[]): T[] => {
+    const a = [...arr];
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  };
   const neighbours = new Map<string, Set<string>>();
   const add = (a: string, b: string) => {
     if (!neighbours.has(a)) neighbours.set(a, new Set());
@@ -727,6 +845,22 @@ export function suggestPciPlan(
   neighbours.forEach((set, id) => degree.set(id, set.size));
 
   const conflicting = (a: Cell, b: Cell) => a.mod3 === b.mod3 || a.pci === b.pci;
+
+  /**
+   * Mod3 clashes that already exist before the plan starts. Moving one of these
+   * is allowed (that is the whole point of the plan); creating a Mod3 clash on
+   * any other pair is not. A penalty larger than the worst possible total score
+   * makes "never introduce a new Mod3 clash" a hard constraint rather than a
+   * preference, so the solver cannot fix one clash by moving it to another pair.
+   */
+  const originalMod3Clash = new Set<string>();
+  for (const p of pairs) {
+    const a = byId.get(p.a);
+    const b = byId.get(p.b);
+    if (a && b && a.mod3 === b.mod3) originalMod3Clash.add(pairKey(p.a, p.b));
+  }
+  const NEW_CLASH_PENALTY = pairs.length * 4 + 100;
+
   /** Pairs touching each cell, so a site rotation only re-scores what it can affect. */
   const pairsOf = new Map<string, { a: string; b: string }[]>();
   for (const p of pairs) {
@@ -772,6 +906,28 @@ export function suggestPciPlan(
   const changed = new Set<string>();
   const notes = new Map<string, string>();
 
+  /** Final suggestion list for the sectors whose PCI actually moved. */
+  const collect = (): PciSuggestion[] => {
+    const suggestions: PciSuggestion[] = [];
+    changed.forEach((id) => {
+      const cell = byId.get(id)!;
+      const orig = original.get(id)!;
+      if (cell.pci === orig.pci) return;
+      const nbrs = [...(neighbours.get(id) ?? [])].map((n) => byId.get(n)!).filter(Boolean);
+      suggestions.push({
+        cell: { ...cell, pci: orig.pci, mod3: orig.mod3 },
+        oldPci: orig.pci,
+        newPci: cell.pci,
+        oldMod3: orig.mod3,
+        newMod3: cell.mod3,
+        clashCount: nbrs.length,
+        conflictsWith: nbrs.map((n) => n.cellName),
+        note: notes.get(id) ?? "",
+      });
+    });
+    return suggestions.sort((a, b) => b.clashCount - a.clashCount);
+  };
+
   /** Pairs (and therefore sites) each site rotation can affect — computed once. */
   const affectedOf = new Map<string, { a: string; b: string }[]>();
   const membersOf = new Map<string, string[]>();
@@ -786,7 +942,7 @@ export function suggestPciPlan(
   // Worklist hill-climbing: only sites whose neighbourhood changed are re-scored,
   // instead of re-scoring every site on every pass.
   const queued = new Set<string>(bySite.keys());
-  const queue: string[] = [...queued];
+  const queue: string[] = variant === 0 ? [...queued] : shuffled([...queued]);
   const maxMoves = bySite.size * 8 + 200;
   let moves = 0;
 
@@ -795,6 +951,10 @@ export function suggestPciPlan(
     queued.delete(key);
     const ids = membersOf.get(key) ?? [];
     if (ids.length < 2) continue;
+    // Locked sectors keep their PCI; only the unlocked ones may rotate, and
+    // only among the PCI values of the unlocked sectors.
+    const movableIdx = ids.map((id, i) => (locked.has(id) ? -1 : i)).filter((i) => i >= 0);
+    if (movableIdx.length < 2) continue;
     const affected = affectedOf.get(key) ?? [];
     if (!affected.length) continue;
     if (!affected.some((p) => conflicting(byId.get(p.a)!, byId.get(p.b)!))) continue;
@@ -803,16 +963,20 @@ export function suggestPciPlan(
     // Score a rotation from per-member neighbour tallies (O(1) per member) plus
     // the few pairs internal to the site, instead of re-summing every affected pair.
     const outer = ids.map((id) => {
-      const mod3 = [0, 0, 0];
+      /** Neighbours in each Mod3 class, split by whether the pair already clashed. */
+      const original = [0, 0, 0];
+      const fresh = [0, 0, 0];
       const pciCount = new Map<number, number>();
       for (const n of neighbours.get(id) ?? []) {
         if (member.has(n)) continue;
         const nb = byId.get(n);
         if (!nb) continue;
-        mod3[((nb.pci % 3) + 3) % 3]++;
+        const m = ((nb.pci % 3) + 3) % 3;
+        if (originalMod3Clash.has(pairKey(id, n))) original[m]++;
+        else fresh[m]++;
         pciCount.set(nb.pci, (pciCount.get(nb.pci) ?? 0) + 1);
       }
-      return { mod3, pciCount };
+      return { original, fresh, pciCount };
     });
     const index = new Map(ids.map((id, i) => [id, i]));
     const internal = affected
@@ -824,10 +988,14 @@ export function suggestPciPlan(
       let n = 0;
       for (let i = 0; i < pcis.length; i++) {
         const p = pcis[i];
-        n += 2 * outer[i].mod3[((p % 3) + 3) % 3] + (outer[i].pciCount.get(p) ?? 0);
+        const m = ((p % 3) + 3) % 3;
+        n += 2 * outer[i].original[m] + NEW_CLASH_PENALTY * outer[i].fresh[m];
+        n += outer[i].pciCount.get(p) ?? 0;
       }
       for (const [i, j] of internal) {
-        if (pcis[i] % 3 === pcis[j] % 3) n += 2;
+        if (pcis[i] % 3 === pcis[j] % 3) {
+          n += originalMod3Clash.has(pairKey(ids[i], ids[j])) ? 2 : NEW_CLASH_PENALTY;
+        }
         if (pcis[i] === pcis[j]) n += 1;
       }
       return n;
@@ -844,26 +1012,36 @@ export function suggestPciPlan(
     let bestGain = 0;
     const consider = (candidate: number[]) => {
       const gain = before - score(candidate);
-      if (gain > bestGain) {
+      // Default pass keeps the first best rotation; alternative passes keep the
+      // last equally-good one, landing on a different plan.
+      if (gain > 0 && (variant === 0 ? gain > bestGain : gain >= bestGain)) {
         bestGain = gain;
         bestPcis = [...candidate];
       }
     };
 
-    if (ids.length <= 6) {
+    if (movableIdx.length <= 6) {
+      const movablePcis = movableIdx.map((i) => current[i]);
       const permute = (rest: number[], acc: number[]) => {
         if (!rest.length) {
-          consider(acc);
+          const candidate = [...current];
+          movableIdx.forEach((idx, k) => {
+            candidate[idx] = acc[k];
+          });
+          consider(candidate);
           return;
         }
         for (let i = 0; i < rest.length; i++)
           permute([...rest.slice(0, i), ...rest.slice(i + 1)], [...acc, rest[i]]);
       };
-      permute(current, []);
+      permute(variant === 0 ? movablePcis : shuffled(movablePcis), []);
     } else {
-      for (let i = 0; i < current.length; i++)
-        for (let j = i + 1; j < current.length; j++) {
+      const order = variant === 0 ? movableIdx : shuffled(movableIdx);
+      for (let a = 0; a < order.length; a++)
+        for (let b = a + 1; b < order.length; b++) {
           const swapped = [...current];
+          const i = order[a];
+          const j = order[b];
           [swapped[i], swapped[j]] = [swapped[j], swapped[i]];
           consider(swapped);
         }
@@ -897,122 +1075,250 @@ export function suggestPciPlan(
       }
   }
 
+  // Rotation-only (the default): the plan is finished here. Every site keeps
+  // exactly the PCI values it already had, they are only re-dealt between its
+  // own sectors, so no new PCI value is ever introduced anywhere in the network.
+  if (opts?.rotationOnly !== false) return collect();
+
   // A rotation-only plan cannot repair sites whose available PCI values all
   // have the wrong Mod3 (or sites represented by a single sector). Finish the
   // plan with strict cost-reducing PCI assignments across the valid LTE range.
   // The score includes every neighbour relation, so fixing an existing clash
   // cannot silently create another one elsewhere.
   /**
-   * Neighbour tallies per cell: Mod3 counts plus a PCI histogram. With these the
-   * cost of any candidate PCI is O(1) instead of a walk over every neighbour,
-   * which turns the 0–503 scan from 504×degree work into 504 lookups.
+   * Neighbour tallies per cell: Mod3 counts split into already-clashing vs
+   * fresh pairs, plus a PCI histogram. With these the cost of any candidate PCI
+   * is O(1) instead of a walk over every neighbour, which turns the 0–503 scan
+   * from 504×degree work into 504 lookups.
    */
   const tallies = (id: string) => {
-    const mod3 = [0, 0, 0];
+    const origMod3 = [0, 0, 0];
+    const freshMod3 = [0, 0, 0];
     const pciCount = new Map<number, number>();
     for (const neighbourId of neighbours.get(id) ?? []) {
       const neighbour = byId.get(neighbourId);
       if (!neighbour) continue;
-      mod3[((neighbour.pci % 3) + 3) % 3]++;
+      const m = ((neighbour.pci % 3) + 3) % 3;
+      if (originalMod3Clash.has(pairKey(id, neighbourId))) origMod3[m]++;
+      else freshMod3[m]++;
       pciCount.set(neighbour.pci, (pciCount.get(neighbour.pci) ?? 0) + 1);
     }
-    return { mod3, pciCount };
+    return { origMod3, freshMod3, pciCount };
   };
 
-  // Worklist again: only cells whose neighbourhood changed get re-scanned.
-  const dirty = new Set<string>(pairs.flatMap((p) => [p.a, p.b]));
-  const work: string[] = [...dirty];
-  const maxAssignments = Math.min(pairs.length * 3 + 20, cells.length * 4 + 50);
-  let assigned = 0;
+  /**
+   * Worklist greedy pass: re-scan only cells whose neighbourhood changed, and
+   * accept a single-cell PCI change only when it strictly lowers the score.
+   * Returns the number of assignments it applied.
+   */
+  const runAssignments = (seed: Iterable<string>, budget: number) => {
+    const dirty = new Set<string>(seed);
+    const work: string[] = [...dirty];
+    let assigned = 0;
 
-  while (work.length && assigned < maxAssignments) {
-    const id = work.shift()!;
-    dirty.delete(id);
-    const cell = byId.get(id);
-    if (!cell) continue;
-    const nbrIds = neighbours.get(id);
-    if (!nbrIds?.size) continue;
-    let conflicted = false;
-    for (const n of nbrIds) {
-      const other = byId.get(n);
-      if (other && conflicting(cell, other)) {
-        conflicted = true;
-        break;
+    while (work.length && assigned < budget) {
+      const id = work.shift()!;
+      dirty.delete(id);
+      if (locked.has(id)) continue; // locked sectors are never re-assigned
+      const cell = byId.get(id);
+      if (!cell) continue;
+      const nbrIds = neighbours.get(id);
+      if (!nbrIds?.size) continue;
+      let conflicted = false;
+      for (const n of nbrIds) {
+        const other = byId.get(n);
+        if (other && conflicting(cell, other)) {
+          conflicted = true;
+          break;
+        }
+      }
+      if (!conflicted) continue;
+
+      const { origMod3, freshMod3, pciCount } = tallies(id);
+      const costFor = (pci: number) => {
+        const m = ((pci % 3) + 3) % 3;
+        return 2 * origMod3[m] + NEW_CLASH_PENALTY * freshMod3[m] + (pciCount.get(pci) ?? 0);
+      };
+      const currentCost = costFor(cell.pci);
+      const groupKey = groupOf.get(id);
+      const usedAtSite = new Set(
+        (groupKey ? (bySite.get(groupKey) ?? []) : [])
+          .filter((otherId) => otherId !== id)
+          .map((otherId) => byId.get(otherId)?.pci)
+          .filter((pci): pci is number => pci != null),
+      );
+
+      let best: { pci: number; improvement: number } | null = null;
+      for (let pci = 0; pci <= 503; pci++) {
+        if (pci === cell.pci || usedAtSite.has(pci)) continue;
+        const improvement = currentCost - costFor(pci);
+        if (improvement <= 0) continue;
+        if (
+          !best ||
+          improvement > best.improvement ||
+          (improvement === best.improvement &&
+            (variant === 0
+              ? Math.abs(pci - cell.pci) < Math.abs(best.pci - cell.pci)
+              : Math.abs(pci - cell.pci) > Math.abs(best.pci - cell.pci)))
+        )
+          best = { pci, improvement };
+      }
+      if (!best) continue;
+
+      const orig = original.get(id);
+      if (!orig) continue;
+      cell.pci = best.pci;
+      cell.mod3 = ((best.pci % 3) + 3) % 3;
+      assigned++;
+      changed.add(id);
+      notes.set(
+        id,
+        `Assign safe PCI ${best.pci} to ${cell.cellName}: PCI ${orig.pci} → ${best.pci} (Mod3 ${orig.mod3} → ${cell.mod3}); checked against all detected neighbours.`,
+      );
+
+      for (const n of nbrIds) {
+        if (dirty.has(n)) continue;
+        dirty.add(n);
+        work.push(n);
+      }
+      if (!dirty.has(id)) {
+        dirty.add(id);
+        work.push(id);
       }
     }
-    if (!conflicted) continue;
+    return assigned;
+  };
 
-    const { mod3, pciCount } = tallies(id);
-    const costFor = (pci: number) => 2 * mod3[((pci % 3) + 3) % 3] + (pciCount.get(pci) ?? 0);
-    const currentCost = costFor(cell.pci);
-    const groupKey = groupOf.get(id);
-    const usedAtSite = new Set(
-      (groupKey ? (bySite.get(groupKey) ?? []) : [])
-        .filter((otherId) => otherId !== id)
-        .map((otherId) => byId.get(otherId)?.pci)
-        .filter((pci): pci is number => pci != null),
-    );
+  runAssignments(
+    pairs.flatMap((p) => [p.a, p.b]),
+    Math.min(pairs.length * 3 + 20, cells.length * 4 + 50),
+  );
 
-    let best: { pci: number; improvement: number } | null = null;
-    for (let pci = 0; pci <= 503; pci++) {
-      if (pci === cell.pci || usedAtSite.has(pci)) continue;
-      const improvement = currentCost - costFor(pci);
-      if (improvement <= 0) continue;
-      if (
-        !best ||
-        improvement > best.improvement ||
-        (improvement === best.improvement &&
-          Math.abs(pci - cell.pci) < Math.abs(best.pci - cell.pci))
-      )
-        best = { pci, improvement };
+  /**
+   * Pairwise PCI swaps across the conflict frontier. The passes above only
+   * accept changes that improve the score on their own, so a sector can stay in
+   * conflict when the only winning move is a two-sector exchange — the classic
+   * local minimum. Both endpoints of every remaining conflict (and their direct
+   * neighbours, which are what block a single change) are considered.
+   */
+  const pairScore = (p: { a: string; b: string }) => {
+    const a = byId.get(p.a);
+    const b = byId.get(p.b);
+    if (!a || !b) return 0;
+    const mod3Cost =
+      a.mod3 === b.mod3 ? (originalMod3Clash.has(pairKey(p.a, p.b)) ? 2 : NEW_CLASH_PENALTY) : 0;
+    return mod3Cost + (a.pci === b.pci ? 1 : 0);
+  };
+  const scoreOf = (list: Iterable<{ a: string; b: string }>) => {
+    let n = 0;
+    for (const p of list) n += pairScore(p);
+    return n;
+  };
+  const touchedBy = (id: string, into: Set<{ a: string; b: string }>) => {
+    for (const p of pairsOf.get(id) ?? []) into.add(p);
+  };
+
+  const SWAP_EVAL_LIMIT = 400_000;
+  const maxSwaps = Math.min(200, 15 + cells.length);
+  let swapEvals = 0;
+  let swaps = 0;
+
+  while (swaps < maxSwaps && swapEvals < SWAP_EVAL_LIMIT) {
+    const open: { a: string; b: string }[] = [];
+    for (const p of pairs) {
+      if (open.length >= 240) break;
+      if (conflicting(byId.get(p.a)!, byId.get(p.b)!)) open.push(p);
     }
-    if (!best) continue;
+    if (!open.length) break;
 
-    const orig = original.get(id);
-    if (!orig) continue;
-    cell.pci = best.pci;
-    cell.mod3 = ((best.pci % 3) + 3) % 3;
-    assigned++;
-    changed.add(id);
-    notes.set(
-      id,
-      `Assign safe PCI ${best.pci} to ${cell.cellName}: PCI ${orig.pci} → ${best.pci} (Mod3 ${orig.mod3} → ${cell.mod3}); checked against all detected neighbours.`,
-    );
+    let best: { u: string; v: string; gain: number } | null = null;
+    const tried = new Set<string>();
+    outer: for (const p of open) {
+      for (const u of [p.a, p.b]) {
+        let checked = 0;
+        for (const v of neighbours.get(u) ?? []) {
+          if (v === u) continue;
+          if (++checked > 24) break;
+          const pairId = u < v ? `${u}|${v}` : `${v}|${u}`;
+          if (tried.has(pairId)) continue;
+          tried.add(pairId);
+          const cu = byId.get(u);
+          const cv = byId.get(v);
+          if (!cu || !cv || cu.pci === cv.pci || locked.has(u) || locked.has(v)) continue;
 
-    for (const n of nbrIds) {
-      if (dirty.has(n)) continue;
-      dirty.add(n);
-      work.push(n);
+          const touched = new Set<{ a: string; b: string }>();
+          touchedBy(u, touched);
+          touchedBy(v, touched);
+          const before = scoreOf(touched);
+
+          const up = cu.pci;
+          const vp = cv.pci;
+          cu.pci = vp;
+          cu.mod3 = ((vp % 3) + 3) % 3;
+          cv.pci = up;
+          cv.mod3 = ((up % 3) + 3) % 3;
+          const after = scoreOf(touched);
+          cu.pci = up;
+          cu.mod3 = ((up % 3) + 3) % 3;
+          cv.pci = vp;
+          cv.mod3 = ((vp % 3) + 3) % 3;
+
+          swapEvals += touched.size;
+          if (swapEvals > SWAP_EVAL_LIMIT) break outer;
+          if (
+            variant === 0
+              ? before - after > (best?.gain ?? 0)
+              : before - after > 0 && before - after >= (best?.gain ?? 0)
+          )
+            best = { u, v, gain: before - after };
+        }
+      }
     }
-    if (!dirty.has(id)) {
-      dirty.add(id);
-      work.push(id);
-    }
+    if (!best) break;
+
+    const cu = byId.get(best.u)!;
+    const cv = byId.get(best.v)!;
+    const up = cu.pci;
+    const vp = cv.pci;
+    cu.pci = vp;
+    cu.mod3 = ((vp % 3) + 3) % 3;
+    cv.pci = up;
+    cv.mod3 = ((up % 3) + 3) % 3;
+    swaps++;
+    const swapped: Array<[Cell, number]> = [
+      [cu, up],
+      [cv, vp],
+    ];
+    swapped.forEach(([cell, from]) => {
+      const orig = original.get(cell.id);
+      if (!orig) return;
+      changed.add(cell.id);
+      const fromMod3 = ((from % 3) + 3) % 3;
+      notes.set(
+        cell.id,
+        `Swap PCIs between interfering sectors: ${cell.cellName} PCI ${from} → ${cell.pci} (Mod3 ${fromMod3} → ${cell.mod3}). Changing both sectors together removes a conflict that no single-sector change could fix.`,
+      );
+    });
   }
 
-  const suggestions: PciSuggestion[] = [];
+  // Swaps can unlock a few more single-cell improvements; run one last bounded
+  // greedy sweep over the affected neighbourhoods.
+  const revisited = new Set<string>(changed);
   changed.forEach((id) => {
-    const cell = byId.get(id)!;
-    const orig = original.get(id)!;
-    if (cell.pci === orig.pci) return;
-    const nbrs = [...(neighbours.get(id) ?? [])].map((n) => byId.get(n)!).filter(Boolean);
-    suggestions.push({
-      cell: { ...cell, pci: orig.pci, mod3: orig.mod3 },
-      oldPci: orig.pci,
-      newPci: cell.pci,
-      oldMod3: orig.mod3,
-      newMod3: cell.mod3,
-      clashCount: nbrs.length,
-      conflictsWith: nbrs.map((n) => n.cellName),
-      note: notes.get(id) ?? "",
-    });
+    for (const n of neighbours.get(id) ?? []) revisited.add(n);
   });
+  runAssignments(revisited, Math.min(300, 30 + revisited.size * 10));
 
-  return suggestions.sort((a, b) => b.clashCount - a.clashCount);
+  return collect();
 }
 
-/** Explains the rare conflicts that remain after rotations and safe assignments. */
-export function explainUnresolvedClash(clash: Clash, cells: Cell[]): string {
+/** Explains the conflicts that remain after the re-plan (rotation, or rotation + assignments). */
+export function explainUnresolvedClash(
+  clash: Clash,
+  cells: Cell[],
+  rotationOnly = true,
+  lockedIds: string[] = [],
+): string {
   const siteKey = (c: Cell) => `${c.lnbts || c.mrbts || c.site || ""}`.trim();
   const coordKey = (c: Cell) => `@${c.lat.toFixed(5)},${c.lon.toFixed(5)}`;
   const sectorCount = (c: Cell) => {
@@ -1021,10 +1327,27 @@ export function explainUnresolvedClash(clash: Clash, cells: Cell[]): string {
   };
   const na = sectorCount(clash.a);
   const nb = sectorCount(clash.b);
+  const manual = clash.manual
+    ? " This link was added manually, so it is treated as a neighbour relation."
+    : "";
+  const lockedSet = new Set(lockedIds);
+  const lockedEnds = [clash.a, clash.b].filter((c) => lockedSet.has(c.id));
+  const lockedNote = lockedEnds.length
+    ? ` ${lockedEnds.map((c) => `${c.cellName} (${c.site})`).join(" and ")} is locked in Step 5, so its PCI cannot move; only the other sector could rotate away, and no rotation of it clears this pair without creating a new clash.`
+    : "";
+
+  if (rotationOnly) {
+    const single = [na < 2 ? clash.a.site : "", nb < 2 ? clash.b.site : ""].filter(Boolean);
+    if (single.length === 2)
+      return `${single.join(" and ")} have a single sector each, so their PCI cannot be rotated inside the site and no rotation can clear this pair.${manual}${lockedNote}`;
+    if (single.length === 1)
+      return `${single[0]} has a single sector, so its PCI cannot be rotated; rotating ${single[0] === clash.a.site ? clash.b.site : clash.a.site} would clash with its other neighbours.${manual}${lockedNote}`;
+    return `Every PCI rotation inside ${clash.a.site} and ${clash.b.site} was evaluated against all detected neighbours; all of them would create a new Mod3 clash, which the plan never allows. No PCI value was changed outside these sites' existing values.${manual}${lockedNote}`;
+  }
 
   if (na < 2 && nb < 2)
-    return `${clash.a.site} and ${clash.b.site} are both highly constrained by their other neighbours; changing either PCI would create an equal or larger conflict elsewhere.`;
-  return `All same-site rotations and safe PCI values from 0–503 were evaluated for ${clash.a.site} and ${clash.b.site}; no single cost-reducing change is available without creating an equal or larger neighbour conflict.`;
+    return `${clash.a.site} and ${clash.b.site} are both highly constrained by their other neighbours; every change to either PCI would create a new Mod3 clash, which the plan never allows.${manual}${lockedNote}`;
+  return `Same-site rotations, safe PCI values from 0–503 and pairwise PCI swaps were evaluated for ${clash.a.site} and ${clash.b.site}; every remaining change would create a new Mod3 clash, which the plan never allows.${manual}${lockedNote}`;
 }
 
 /** Polygon points for a sector wedge, in [lat, lon] pairs. */

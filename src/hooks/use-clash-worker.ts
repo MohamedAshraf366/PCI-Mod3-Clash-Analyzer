@@ -75,15 +75,23 @@ export function useClashWorker() {
           string,
           { clashCount: number; conflictsWith: string[]; note: string }
         >();
-        if (req.clashes.length) {
-          const sug = suggestPciPlan(current, req.clashes, req.opts);
-          const byId = new Map(sug.filter((s) => s.newPci != null).map((s) => [s.cell.id, s]));
+        // Derive the clash list here (not from the caller) so a link added a
+        // moment ago is always part of this re-plan. See handleReplan.
+        const { clashes } = analyzeClashes(req.cells, req.opts);
+        if (clashes.length) {
+          const sug = suggestPciPlan(current, clashes, req.opts);
+          const locked = new Set(req.opts.lockedIds ?? []);
+          const byId = new Map(
+            sug
+              .filter((s) => s.newPci != null && !locked.has(s.cell.id))
+              .map((s) => [s.cell.id, s]),
+          );
           current = current.map((c) => {
             const s = byId.get(c.id);
             return s && s.newPci != null ? { ...c, pci: s.newPci, mod3: s.newPci % 3 } : c;
           });
           sug.forEach((s) => {
-            if (s.newPci != null)
+            if (s.newPci != null && !locked.has(s.cell.id))
               notes.set(s.cell.id, {
                 clashCount: s.clashCount,
                 conflictsWith: s.conflictsWith,
@@ -144,9 +152,9 @@ export function useClashWorker() {
   );
 
   const runReplan = useCallback(
-    (cells: Cell[], clashes: Clash[], opts: ClashOptions): Promise<ReplanResult> => {
+    (cells: Cell[], opts: ClashOptions): Promise<ReplanResult> => {
       const id = ++nextId.current;
-      return send({ kind: "replan", id, cells, clashes, opts }).then((res) => {
+      return send({ kind: "replan", id, cells, opts }).then((res) => {
         const r = res as ReplanResponse;
         return {
           suggestions: r.suggestions,

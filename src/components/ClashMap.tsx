@@ -6,7 +6,7 @@ import "leaflet/dist/leaflet.css";
 import type { Cell, Clash } from "@/lib/mod3";
 import { MOD3_COLORS, pairKey, sectorCenter, sectorPolygon } from "@/lib/mod3";
 
-export type DrawShape = "polygon" | "rectangle" | "circle" | null;
+export type DrawShape = "polygon" | "rectangle" | "circle" | "edit" | null;
 
 type Props = {
   cells: Cell[];
@@ -27,6 +27,10 @@ type Props = {
   /** Closed selection shape as [lat, lng] pairs. */
   selectionPath?: [number, number][] | null;
   onSelectionDrawn?: (path: [number, number][] | null) => void;
+  /** Edited selection path while in "edit" mode (stays in edit mode). */
+  onSelectionEdited?: (path: [number, number][]) => void;
+  /** Leaves edit mode (Esc / toggle off), without discarding the path. */
+  onEditDone?: () => void;
   /** Relations count per cell id, used to size the glow. */
   degrees?: Record<string, number>;
   /** Stroke width in px for clash link lines. */
@@ -122,6 +126,8 @@ export default function ClashMap({
   drawShape = null,
   selectionPath = null,
   onSelectionDrawn,
+  onSelectionEdited,
+  onEditDone,
   degrees = {},
   linkWidth = 4,
   glow = 100,
@@ -138,6 +144,8 @@ export default function ClashMap({
   const deleteRef = useRef(onDeleteLink);
   const clickRef = useRef(onSectorClick);
   const drawnRef = useRef(onSelectionDrawn);
+  const editedRef = useRef(onSelectionEdited);
+  const editDoneRef = useRef(onEditDone);
   const colorRef = useRef(onSetLinkColor);
   const fittedRef = useRef<string>("");
   const [ready, setReady] = useState(false);
@@ -146,6 +154,8 @@ export default function ClashMap({
   deleteRef.current = onDeleteLink;
   clickRef.current = onSectorClick;
   drawnRef.current = onSelectionDrawn;
+  editedRef.current = onSelectionEdited;
+  editDoneRef.current = onEditDone;
   colorRef.current = onSetLinkColor;
 
   // Init once (browser only).
@@ -197,6 +207,7 @@ export default function ClashMap({
       container.style.cursor = "";
       return;
     }
+    if (drawShape === "edit") return; // handled by the edit effect below
     container.style.cursor = "crosshair";
     map.doubleClickZoom.disable();
 
@@ -358,12 +369,12 @@ export default function ClashMap({
     };
   }, [ready, drawShape]);
 
-  // Persisted selection shape.
+  // Persisted selection shape (hidden while editing — the edit effect draws it).
   useEffect(() => {
     if (!ready || !mapRef.current) return;
     selectionRef.current?.remove();
     selectionRef.current = null;
-    if (!selectionPath?.length) return;
+    if (drawShape === "edit" || !selectionPath?.length) return;
     selectionRef.current = L.polygon(selectionPath, {
       color: "#facc15",
       weight: 2,
@@ -371,7 +382,102 @@ export default function ClashMap({
       fillOpacity: 0.05,
       interactive: false,
     }).addTo(mapRef.current);
-  }, [ready, selectionPath]);
+  }, [ready, selectionPath, drawShape]);
+
+  // Polygon editing: draggable vertices, edge handles to insert points,
+  // right-click a vertex to delete it. Every change commits immediately.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map || drawShape !== "edit" || !selectionPath?.length) return;
+    map.doubleClickZoom.disable();
+
+    const pts = selectionPath.map((p) => L.latLng(p[0], p[1]));
+    const group = L.layerGroup().addTo(map);
+    const poly = L.polygon(pts, {
+      color: "#facc15",
+      weight: 2,
+      fillColor: "#facc15",
+      fillOpacity: 0.08,
+      interactive: false,
+    }).addTo(group);
+
+    const container = map.getContainer();
+    const hint = L.DomUtil.create("div", "", container);
+    hint.style.cssText =
+      "position:absolute;left:50%;top:10px;transform:translateX(-50%);z-index:1000;" +
+      "background:rgba(17,24,39,.88);color:#fff;font-size:12px;line-height:1.35;padding:6px 10px;" +
+      "border-radius:8px;pointer-events:none;text-align:center;max-width:92%";
+    hint.textContent =
+      "Drag points to move them · click a small edge handle to add a point · right-click a point to delete it · Esc to finish";
+
+    const commit = () => editedRef.current?.(pts.map((p) => [p.lat, p.lng] as [number, number]));
+
+    const dotIcon = (size: number, bg: string) =>
+      L.divIcon({
+        className: "",
+        html: `<div style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2px solid #facc15;box-sizing:border-box;cursor:pointer"></div>`,
+        iconSize: [size, size],
+        iconAnchor: [size / 2, size / 2],
+      });
+
+    let handles: L.Marker[] = [];
+    const syncHandles = () => {
+      handles.forEach((h) => h.remove());
+      handles = [];
+      pts.forEach((p, i) => {
+        const m = L.marker(p, {
+          icon: dotIcon(14, "#111827"),
+          draggable: true,
+          keyboard: false,
+        }).addTo(group);
+        m.on("drag", () => {
+          pts[i] = m.getLatLng();
+          poly.setLatLngs(pts);
+        });
+        m.on("dragend", () => commit());
+        m.on("contextmenu", (e: L.LeafletMouseEvent) => {
+          if (pts.length <= 3) return;
+          e.originalEvent.preventDefault();
+          pts.splice(i, 1);
+          poly.setLatLngs(pts);
+          syncHandles();
+          commit();
+        });
+        handles.push(m);
+      });
+      // Edge handles (skipped for very dense rings like drawn circles).
+      if (pts.length <= 24) {
+        pts.forEach((p, i) => {
+          const q = pts[(i + 1) % pts.length];
+          const mid = L.latLng((p.lat + q.lat) / 2, (p.lng + q.lng) / 2);
+          const m = L.marker(mid, {
+            icon: dotIcon(10, "#facc15"),
+            draggable: false,
+            keyboard: false,
+          }).addTo(group);
+          m.on("click", () => {
+            pts.splice(i + 1, 0, mid);
+            poly.setLatLngs(pts);
+            syncHandles();
+            commit();
+          });
+          handles.push(m);
+        });
+      }
+    };
+    syncHandles();
+
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") editDoneRef.current?.();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      hint.remove();
+      group.remove();
+      map.doubleClickZoom.enable();
+    };
+  }, [ready, drawShape, selectionPath]);
 
   // Sectors + clash links.
   useEffect(() => {

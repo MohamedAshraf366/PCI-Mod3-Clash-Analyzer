@@ -27,7 +27,6 @@ export type ReplanRequest = {
   kind: "replan";
   id: number;
   cells: Cell[];
-  clashes: Clash[];
   opts: ClashOptions;
 };
 
@@ -68,20 +67,30 @@ function handleAnalyze(req: AnalyzeRequest): AnalyzeResponse {
   return { kind: "analyze", id: req.id, clashes, groups, perf: getPerf() };
 }
 
-/** Same logic the UI used to run inline: prefer same-site rotations, then safe LTE PCI assignments. */
+/** Same logic the UI used to run inline: rotate PCIs inside each site (see ClashOptions.rotationOnly). */
 function handleReplan(req: ReplanRequest): ReplanResponse {
   let current = req.cells;
   const notes = new Map<string, { clashCount: number; conflictsWith: string[]; note: string }>();
 
-  if (req.clashes.length) {
-    const sug: PciSuggestion[] = suggestPciPlan(current, req.clashes, req.opts);
-    const byId = new Map(sug.filter((s) => s.newPci != null).map((s) => [s.cell.id, s]));
+  // Re-derive the clash list from the same cells/options the re-plan uses. The
+  // caller used to pass it in, but that array could still describe the network
+  // BEFORE a manual link was added, so the new link would silently be ignored
+  // (and an all-empty list skipped the re-plan entirely). Deriving it here makes
+  // links and option changes impossible to miss.
+  const { clashes } = analyzeClashes(req.cells, req.opts);
+
+  if (clashes.length) {
+    const sug: PciSuggestion[] = suggestPciPlan(current, clashes, req.opts);
+    const locked = new Set(req.opts.lockedIds ?? []);
+    const byId = new Map(
+      sug.filter((s) => s.newPci != null && !locked.has(s.cell.id)).map((s) => [s.cell.id, s]),
+    );
     current = current.map((c) => {
       const s = byId.get(c.id);
       return s && s.newPci != null ? { ...c, pci: s.newPci, mod3: s.newPci % 3 } : c;
     });
     sug.forEach((s) => {
-      if (s.newPci != null)
+      if (s.newPci != null && !locked.has(s.cell.id))
         notes.set(s.cell.id, {
           clashCount: s.clashCount,
           conflictsWith: s.conflictsWith,

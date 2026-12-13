@@ -27,8 +27,9 @@ offsets, causing **CRS interference** and degraded throughput. This analyzer:
 3. **Detects** Mod3 and same-PCI clashes between neighbouring sectors using
    distance, beam geometry, and shared-coverage tiles (including 3-way+
    multi-sector overlaps).
-4. **Re-plans** PCIs — preferring safe same-site PCI rotations, then assigning
-   the lowest-conflict PCI from the LTE 0–503 range.
+4. **Re-plans** PCIs by rotating values inside each site (rotation-only by
+   default; fresh 0–503 PCIs only when that toggle is off), honouring Step 5
+   sector locks, and never creating a new Mod3 clash.
 5. **Exports** the solved plan as CSV, a PDF report, or a KML map for Google
    Earth.
 
@@ -39,6 +40,7 @@ Everything runs **entirely in the browser** — no server, no data upload.
 ## Features
 
 ### Data import
+
 - Drag & drop or file-picker upload: **CSV, TSV, TXT, XLSX, XLS, XLSM, ODS**
 - Paste a table manually into the textarea
 - Flexible column auto-detection (`NAME`, `TX_ID`, `LATITUDE`, `LONGITUDE`,
@@ -46,20 +48,27 @@ Everything runs **entirely in the browser** — no server, no data upload.
 - Automatic fixes with warnings: swapped lat/lon, out-of-range coordinates,
   `0,0` rows, invalid PCI values
 - Chunked parsing with **live progress** (rows/s, ETA, parsed cells)
+- Google Earth **KML/KMZ cell-identity files** (Point placemarks with a Serving
+  Cell Identity) can also be loaded as the sector table
 - Downloadable blank template and one-click sample data
 
 ### Map & analysis scope
+
 - Leaflet map with **Google Roadmap / Hybrid / Satellite / Terrain**, **Bing
   Road / Hybrid / Satellite**, and **OpenStreetMap** layers — no API keys
 - Sector beam wedges coloured by Mod3, with clashed sectors enlarged + glowing
-- Draw a **polygon / rectangle / circle** analysis area; only cells inside are
-  analysed, while outside cells can stay visible for context
+- Draw a **polygon / rectangle / circle** analysis area, or **upload a KML/KMZ
+  polygon** saved from Google Earth (e.g. `Mallawi.kmz`); only cells inside are
+  analysed, while outside cells can stay visible for context. An existing area
+  (drawn or uploaded) can be modified with **Edit polygon**: drag points to move
+  them, click an edge handle to add a point, right-click a point to delete it
 - Band / layer filter and multi-term site-name filter
 - Map search that jumps to any site or cell
 - Full-screen map mode (Esc to exit)
 - Virtualised rendering for large datasets (>300 cells)
 
 ### Clash detection
+
 - Neighbour search radius, sector beamwidth, and coverage length controls
 - Facing-sector test, co-sited sector test, and shared-coverage tile grid
 - **Multi-sector (3-way+) overlap groups** with tile counts and shared area (m²)
@@ -70,16 +79,37 @@ Everything runs **entirely in the browser** — no server, no data upload.
 - Live summary: cells, clash pairs, same-PCI pairs, sectors to re-plan, groups
 
 ### PCI re-plan
-- Same-site PCI **rotations** preferred (exhaustive for ≤6 sectors, pairwise
-  swaps above that)
-- Falls back to the **lowest-conflict PCI in 0–503**, checked against every
-  detected neighbour relation so fixes never create new clashes
+
+- **Step 5 lock list**: every sector is listed by NAME and TX_ID with an
+  **Option** checkbox; ticked sectors are frozen — their PCI never moves in the
+  rotation/re-plan (Step 6), the after-solve map (Step 7) or exports,
+  while still counting as fixed neighbours when other sectors are scored
+- **Rotation only by default**: the solver re-deals the PCI values each site
+  already uses between its own sectors (exhaustive for ≤6 sectors, pairwise
+  swaps above that) — it never introduces a new PCI value, in Step 6/Step 7 or
+  in any export
+- Toggle **"Solve by rotating PCIs inside each site"** off to additionally allow
+  the lowest-conflict PCI in 0–503 and cross-site swaps, still checked against
+  every detected neighbour relation so fixes never create new clashes
+- **No-new-clash guarantee**: a pair that did not already clash can never be
+  made to clash, so the after-solve links are always a subset of the before ones
 - Worklist hill-climbing for performance on large networks
 - Side-by-side **after-solve map** with changed sectors, remaining clashes, and
   explanations for conflicts that cannot be auto-fixed
+- **Manual site rotation in Step 7**: every site is listed by name with an
+  optional **Rotate** button that cycles that site's unlocked sectors' PCIs by
+  one step (Step 5 locked sectors stay fixed), then recalculates the Mod 3
+  clashes/groups for the rotated plan; "Reset to solver plan" undoes it. The
+  table is collapsible (open by default), shows all sites at full height, and
+  site rows keep a fixed order — rotating updates a row in place, never moves it
+- **Find another solution** (Steps 6 and 7): re-runs the solver re-rotating the
+  cells with a different seeded site order and tie-breaking, which can land on
+  a different valid plan; all rules (locks, rotation-only, no new Mod 3 clash)
+  still apply, and "Back to first solution" restores the default plan
 - Mod3 distribution before → after
 
 ### Exports
+
 - **PCI re-plan CSV** (`pci_replan.csv`)
 - **Clashes CSV** (`mod3_clashes.csv`) with reason, group, tiles, shared area
 - **Overlap groups CSV** (`mod3_overlap_groups.csv`)
@@ -90,6 +120,7 @@ Everything runs **entirely in the browser** — no server, no data upload.
   manual links), and a separate folder of links remaining after the solve
 
 ### UX & engineering
+
 - Light/dark theme persisted in `localStorage`
 - Accessible controls (ARIA live regions, keyboard navigation, focus rings)
 - Off-main-thread analysis via Web Worker with synchronous fallback
@@ -102,6 +133,7 @@ Everything runs **entirely in the browser** — no server, no data upload.
 ## How to run
 
 ### Prerequisites
+
 - **Node.js 18.18+** (Node 20 LTS recommended)
 - **npm** (bundled with Node.js)
 
@@ -126,7 +158,13 @@ npm run build
 npm start
 ```
 
-`npm start` serves the optimized build on <http://localhost:3000>.
+`npm start` serves the optimized build on <http://localhost:3000>
+(use `npm start -- -p 3001` for a different port).
+
+> **After every `npm run build`, restart the running server** and hard-refresh
+> the browser tab (Ctrl+F5). A server left running from a previous build keeps
+> referencing its old chunk files and the page then fails with
+> `ChunkLoadError` (e.g. when uploading an XLSX file).
 
 ### 4. Lint / format (optional)
 
@@ -136,11 +174,20 @@ npm run format
 ```
 
 ### Quick start in the app
+
 1. Click **Load sample** (or drop your own site table).
-2. Optionally pick a band, filter sites, or draw an analysis area on the map.
+2. Optionally pick a band, filter sites, or set the analysis area — draw a
+   polygon/rectangle/circle, upload a KML/KMZ polygon, and refine it with
+   **Edit polygon**.
 3. Tune the neighbour radius / beamwidth if needed.
-4. Review the clash pairs and the suggested PCI re-plan.
-5. Export the plan (CSV / PDF / KML) and the after-solve site table.
+4. Explore the map (Step 4): hover links, and link/unlink sectors manually.
+5. In **Step 5**, tick **Option** on any `NAME` / `TX_ID` row whose PCI must not
+   move.
+6. Review the suggested re-plan in **Step 6** (use **Find another solution** to
+   re-rotate the cells into a different valid plan).
+7. Check the after-solve map in **Step 7** — rotate individual sites manually
+   there if you want, with clashes recalculated after every rotation.
+8. Export the plan (CSV / PDF / KML) and the after-solve site table.
 
 ---
 
@@ -159,17 +206,17 @@ This is a standard Next.js app and deploys with no extra configuration:
 
 ## Tech stack
 
-| Area | Technology |
-| --- | --- |
-| Framework | Next.js 15 (App Router), React 19 |
-| Language | TypeScript (strict) |
-| Styling | Tailwind CSS v4, `tw-animate-css`, OKLCH design tokens |
-| UI primitives | Radix UI / shadcn-ui patterns |
-| Map | Leaflet 1.9 |
-| Spreadsheets | `xlsx` |
-| PDF | `jspdf` + `jspdf-autotable` |
-| Async state | TanStack Query |
-| Off-thread compute | Web Worker (`src/lib/clash-worker.ts`) |
+| Area               | Technology                                             |
+| ------------------ | ------------------------------------------------------ |
+| Framework          | Next.js 15 (App Router), React 19                      |
+| Language           | TypeScript (strict)                                    |
+| Styling            | Tailwind CSS v4, `tw-animate-css`, OKLCH design tokens |
+| UI primitives      | Radix UI / shadcn-ui patterns                          |
+| Map                | Leaflet 1.9                                            |
+| Spreadsheets       | `xlsx`, `jszip` (KMZ reading)                          |
+| PDF                | `jspdf` + `jspdf-autotable`                            |
+| Async state        | TanStack Query                                         |
+| Off-thread compute | Web Worker (`src/lib/clash-worker.ts`)                 |
 
 ---
 
@@ -186,7 +233,7 @@ app/                         Next.js App Router routes, layout, metadata, sitema
 src/
   components/
     home-client.tsx          Main UI: import, controls, tables, exports, KML
-    ClashMap.tsx             Leaflet map: sectors, clash links, drawing tools
+    ClashMap.tsx             Leaflet map: sectors, clash links, draw + edit tools
     client-only.tsx          SSR guard for browser-only components
     ui/                      Radix-based UI components
   hooks/
@@ -194,9 +241,11 @@ src/
     use-theme.ts             Light/dark theme persistence
     use-mobile.tsx           Mobile breakpoint hook
   lib/
-    mod3.ts                  Core clash detection, shared-area groups, PCI re-plan
+    mod3.ts                  Core clash detection, shared-area groups, PCI re-plan (rotation, locks, variants)
     clash-worker.ts          Worker entry point (analyze + replan)
     read-table-file.ts       CSV/TSV/XLSX reading with progress
+    read-kml.ts              KML/KMZ cell-identity (Point placemark) reading
+    read-polygon.ts          KML/KMZ polygon extraction for the analysis area
     utils.ts                 cn() helper
 ```
 
@@ -212,11 +261,14 @@ src/
    by 2+ same-Mod3 sectors reveal pairwise and 3-way+ interference.
 4. **Relate** each candidate pair (facing beams, co-sited beams, or overlapping
    footprints) and record a clash when Mod3 (or PCI) matches.
-5. **Re-plan**: rotate PCIs within each physical site to reduce conflicts, then
-   assign safe 0–503 PCIs where rotation cannot help — always re-scoring every
-   neighbour relation so no new clash is introduced.
+5. **Re-plan**: rotate PCIs within each physical site to reduce conflicts
+   (rotation-only by default; lowest-conflict 0–503 PCIs and cross-site swaps
+   only when that toggle is off), skipping Step 5 locked sectors and always
+   re-scoring every neighbour relation so no new clash is introduced.
+   Alternative plans re-rotate with a different seeded order.
 6. **Re-analyse** the resolved cells and present before/after maps, tables,
-   and exports.
+   and exports — with optional manual per-site rotation in Step 7, recalculated
+   after every rotation.
 
 ---
 
