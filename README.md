@@ -96,12 +96,14 @@ Everything runs **entirely in the browser** — no server, no data upload.
 - Worklist hill-climbing for performance on large networks
 - Side-by-side **after-solve map** with changed sectors, remaining clashes, and
   explanations for conflicts that cannot be auto-fixed
-- **Manual site rotation in Step 7**: every site is listed by name with an
-  optional **Rotate** button that cycles that site's unlocked sectors' PCIs by
-  one step (Step 5 locked sectors stay fixed), then recalculates the Mod 3
-  clashes/groups for the rotated plan; "Reset to solver plan" undoes it. The
-  table is collapsible (open by default), shows all sites at full height, and
-  site rows keep a fixed order — rotating updates a row in place, never moves it
+- **Manual site rotation in Step 7**: every site is listed by name with
+  **Rotate ↻ / Reverse ↺** buttons (always enabled) that cycle that site's
+  unlocked sectors' PCIs by one step clockwise or in reverse (Step 5 locked
+  sectors stay fixed), then recalculates the Mod 3 clashes/groups for the
+  rotated plan; sites with fewer than two unlocked sectors explain why they
+  cannot rotate. "Reset to solver plan" undoes it. The table is collapsible
+  (open by default), shows all sites at full height, and site rows keep a
+  fixed order — rotating updates a row in place, never moves it
 - **Find another solution** (Steps 6 and 7): re-runs the solver re-rotating the
   cells with a different seeded site order and tie-breaking, which can land on
   a different valid plan; all rules (locks, rotation-only, no new Mod 3 clash)

@@ -27,7 +27,7 @@ import { useClashWorker } from "@/hooks/use-clash-worker";
 import { TABLE_ACCEPT, readTableFile } from "@/lib/read-table-file";
 import { readKmlFile } from "@/lib/read-kml";
 import { POLYGON_FILE_ACCEPT, readPolygonFile } from "@/lib/read-polygon";
-import type { Cell, Clash, ClashGroup } from "@/lib/mod3";
+import type { Cell, Clash, ClashGroup, RotateDirection } from "@/lib/mod3";
 import { ChevronDown, Github, Link2, Linkedin, Globe, Search, X } from "lucide-react";
 
 import {
@@ -438,21 +438,35 @@ export default function HomeClient() {
     groups: ClashGroup[];
   } | null>(null);
   const [rotatingSite, setRotatingSite] = useState<string | null>(null);
+  const [manualRotateMsg, setManualRotateMsg] = useState<string | null>(null);
 
   useEffect(() => {
     setManualPlan(null);
+    setManualRotateMsg(null);
   }, [replanResult]);
 
   const resolvedCells = manualPlan?.cells ?? planCells;
   const resolvedClashes = manualPlan?.clashes ?? planClashes;
   const resolvedGroups = manualPlan?.groups ?? planGroups;
 
-  const rotateSiteByKey = (groupKey: string) => {
-    const next = rotateSiteCells(resolvedCells, groupKey, lockedIds);
-    if (!next) return;
+  const rotateSiteByKey = (groupKey: string, siteName: string, direction: RotateDirection) => {
+    const next = rotateSiteCells(resolvedCells, groupKey, lockedIds, direction);
+    if (!next) {
+      // Enabled in all cases: explain instead of a silently dead button. A site
+      // needs at least two unlocked sectors to rotate PCIs among themselves.
+      setManualRotateMsg(
+        `Site “${siteName}” cannot rotate: fewer than two unlocked sectors in scope (single-sector site, or the rest are locked in Step 5). Its PCI is unchanged.`,
+      );
+      return;
+    }
     setRotatingSite(groupKey);
     runAnalyze(next, analyzeOpts)
-      .then((res) => setManualPlan({ cells: next, clashes: res.clashes, groups: res.groups }))
+      .then((res) => {
+        setManualPlan({ cells: next, clashes: res.clashes, groups: res.groups });
+        setManualRotateMsg(
+          `Rotated site “${siteName}” ${direction === "cw" ? "clockwise ↻" : "reverse ↺"} — Mod3 clashes recalculated: ${res.clashes.length} pair(s) remain.`,
+        );
+      })
       .catch(() => undefined)
       .finally(() => setRotatingSite(null));
   };
@@ -2473,7 +2487,14 @@ export default function HomeClient() {
                     </Button>
                   </CollapsibleTrigger>
                   {manualPlan && (
-                    <Button size="sm" variant="ghost" onClick={() => setManualPlan(null)}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setManualPlan(null);
+                        setManualRotateMsg(null);
+                      }}
+                    >
                       Reset to solver plan
                     </Button>
                   )}
@@ -2481,12 +2502,15 @@ export default function HomeClient() {
                 <CollapsibleContent className="mt-2">
                   <div className="space-y-2">
                     <p className="text-xs text-muted-foreground">
-                      Click <strong>Rotate</strong> to cycle the PCIs of that site&apos;s unlocked
-                      sectors by one step (each sector takes the next sector&apos;s PCI). Sectors
-                      locked in Step 5 keep their PCI. After every rotation the Mod3 clashes and
-                      groups are recalculated and the map above updates — manual rotation can also
-                      create a new clash, so rotate again or reset if the count goes up. Site rows
-                      keep a fixed order; only their PCIs and status update in place.
+                      Click <strong>Rotate ↻</strong> or <strong>Reverse ↺</strong> to cycle the
+                      PCIs of that site&apos;s unlocked sectors by one step clockwise (each sector
+                      takes the next sector&apos;s PCI) or in reverse (each takes the previous one).
+                      Both buttons are always enabled; a site with fewer than two unlocked sectors
+                      explains why it cannot rotate instead. Sectors locked in Step 5 keep their
+                      PCI. After every rotation the Mod3 clashes and groups are recalculated and the
+                      map above updates — manual rotation can also create a new clash, so rotate
+                      again or reset if the count goes up. Site rows keep a fixed order; only their
+                      PCIs and status update in place.
                     </p>
                     <div
                       className="panel"
@@ -2541,25 +2565,37 @@ export default function HomeClient() {
                                 )}
                               </td>
                               <td className="p-2 text-right">
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  onClick={() => rotateSiteByKey(row.key)}
-                                  disabled={row.movable < 2 || rotatingSite !== null}
-                                  title={
-                                    row.movable < 2
-                                      ? "Fewer than two unlocked sectors — this site cannot rotate"
-                                      : "Cycle this site's unlocked sectors' PCIs by one step, then recalculate Mod3 clashes"
-                                  }
-                                >
-                                  {rotatingSite === row.key ? "Rotating…" : "Rotate"}
-                                </Button>
+                                <div className="inline-flex flex-wrap justify-end gap-1.5">
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => rotateSiteByKey(row.key, row.site, "cw")}
+                                    disabled={rotatingSite !== null}
+                                    title="Rotate this site's unlocked sectors' PCIs one step clockwise (each sector takes the next sector's PCI), then recalculate Mod3 clashes"
+                                  >
+                                    {rotatingSite === row.key ? "Rotating…" : "Rotate ↻"}
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => rotateSiteByKey(row.key, row.site, "ccw")}
+                                    disabled={rotatingSite !== null}
+                                    title="Rotate this site's unlocked sectors' PCIs one step in reverse (each sector takes the previous sector's PCI), then recalculate Mod3 clashes"
+                                  >
+                                    Reverse ↺
+                                  </Button>
+                                </div>
                               </td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
                     </div>
+                    {manualRotateMsg && (
+                      <p aria-live="polite" className="text-xs text-muted-foreground">
+                        {manualRotateMsg}
+                      </p>
+                    )}
                     {manualPlan && (
                       <p aria-live="polite" className="text-xs text-muted-foreground">
                         Manual rotation applied — Mod3 clashes recalculated:{" "}

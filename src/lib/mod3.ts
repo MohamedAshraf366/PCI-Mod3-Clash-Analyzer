@@ -748,22 +748,30 @@ export function siteGroupKey(c: Cell): string {
   return k || `@${c.lat.toFixed(5)},${c.lon.toFixed(5)}`;
 }
 
+/** Manual rotation direction: "cw" takes the next sector's PCI, "ccw" the previous one's. */
+export type RotateDirection = "cw" | "ccw";
+
 /**
- * Manually rotate one site's PCIs by one step (Step 7 "Rotate" button): every
- * unlocked sector of the site takes the PCI of the next unlocked sector, cyclically.
- * Locked sectors (Step 5) keep their PCI and are skipped. Returns a new cell list,
- * or null when the site has fewer than two unlocked sectors to rotate.
+ * Manually rotate one site's PCIs by one step (Step 7 Rotate buttons): every
+ * unlocked sector of the site takes the PCI of the next ("cw") or previous
+ * ("ccw") unlocked sector, cyclically — so "ccw" exactly undoes a "cw" step.
+ * Locked sectors (Step 5) keep their PCI and are skipped. Returns a new cell
+ * list, or null when the site has fewer than two unlocked sectors to rotate.
  */
 export function rotateSiteCells(
   cells: Cell[],
   groupKey: string,
   lockedIds: string[] = [],
+  direction: RotateDirection = "cw",
 ): Cell[] | null {
   const locked = new Set(lockedIds);
   const movable = cells.filter((c) => siteGroupKey(c) === groupKey && !locked.has(c.id));
   if (movable.length < 2) return null;
+  const n = movable.length;
   const nextPci = new Map(
-    movable.map((c, i) => [c.id, movable[(i + 1) % movable.length].pci] as const),
+    movable.map(
+      (c, i) => [c.id, movable[direction === "ccw" ? (i - 1 + n) % n : (i + 1) % n].pci] as const,
+    ),
   );
   return cells.map((c) => {
     const pci = nextPci.get(c.id);
