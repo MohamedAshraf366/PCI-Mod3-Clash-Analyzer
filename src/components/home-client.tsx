@@ -29,7 +29,7 @@ import { readKmlFile } from "@/lib/read-kml";
 import { POLYGON_FILE_ACCEPT, readPolygonFile } from "@/lib/read-polygon";
 import type { ReplanSuggestion } from "@/lib/clash-worker";
 import type { Cell, Clash, ClashGroup, RotateDirection, SuggestionAction } from "@/lib/mod3";
-import { ChevronDown, Github, Link2, Linkedin, Globe, Search, X } from "lucide-react";
+import { ChevronDown, Github, Link2, Linkedin, Globe, RotateCcw, Search, X } from "lucide-react";
 
 import {
   MOD3_COLORS,
@@ -104,6 +104,8 @@ type Step7SiteRow = {
   cells: Cell[];
   movable: number;
   clashing: boolean;
+  /** True when this site's PCIs differ from the solver plan (manual rotation applied). */
+  manual: boolean;
 };
 
 /** One cell's before → after PCI for a Step 7 manual site rotation click. */
@@ -155,18 +157,25 @@ const SiteRotateRow = memo(function SiteRotateRow({
   onReset: (key: string, site: string) => void;
 }) {
   return (
-    <tr className="border-t border-border/70 transition-colors hover:bg-surface-2/50">
+    <tr
+      className={`border-t border-border/70 transition-colors ${
+        row.manual ? "bg-destructive/5 hover:bg-destructive/10" : "hover:bg-surface-2/50"
+      }`}
+    >
       <td className="p-2 font-medium">{row.site}</td>
       <td className="p-2 text-xs text-muted-foreground">
         {row.cells.length} · {row.bands.join(", ")}
       </td>
       <td className="p-2 text-xs">{row.cells.map((c) => `${c.cellName}=${c.pci}`).join(" · ")}</td>
       <td className="p-2">
-        {row.clashing ? (
-          <Badge variant="destructive">Clashing</Badge>
-        ) : (
-          <span className="text-xs text-muted-foreground">Clear</span>
-        )}
+        <div className="flex flex-wrap items-center gap-1">
+          {row.clashing ? (
+            <Badge variant="destructive">Clashing</Badge>
+          ) : (
+            <span className="text-xs text-muted-foreground">Clear</span>
+          )}
+          {row.manual && <Badge variant="secondary">Manually rotated</Badge>}
+        </div>
       </td>
       <td className="p-2 text-right">
         <div className="inline-flex flex-wrap justify-end gap-1.5">
@@ -193,9 +202,21 @@ const SiteRotateRow = memo(function SiteRotateRow({
             variant="outline"
             onClick={() => onReset(row.key, row.site)}
             disabled={busy}
+            className={`gap-1.5 ${
+              row.manual
+                ? "border-destructive/60 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                : ""
+            }`}
             title="Reset this site's sectors to the solver default PCIs (cancels manual rotations for this site only), then recalculate Mod3 clashes"
           >
-            {activeAction === "reset" ? "Resetting…" : "Reset"}
+            {activeAction === "reset" ? (
+              "Resetting…"
+            ) : (
+              <>
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                Reset
+              </>
+            )}
           </Button>
         </div>
       </td>
@@ -698,6 +719,16 @@ export default function HomeClient() {
       if (ka) clashingKeys.add(ka);
       if (kb) clashingKeys.add(kb);
     }
+    // A site is "manual" when at least one of its sectors differs from the
+    // solver plan, so the row can be marked and Reset highlighted.
+    const planPciById = new Map(planCells.map((c) => [c.id, c.pci]));
+    const manualKeys = new Set<string>();
+    for (const c of resolvedCells) {
+      const planPci = planPciById.get(c.id);
+      if (planPci == null || planPci === c.pci) continue;
+      const key = resolvedSiteGrouping.keyByCellId.get(c.id);
+      if (key) manualKeys.add(key);
+    }
     const byKey = new Map<
       string,
       { key: string; site: string; bands: string[]; cells: Cell[]; movable: number }
@@ -713,8 +744,15 @@ export default function HomeClient() {
       if (!row.bands.includes(c.band)) row.bands.push(c.band);
       if (!lockedSet.has(c.id)) row.movable++;
     }
-    return [...byKey.values()].map((r) => ({ ...r, clashing: clashingKeys.has(r.key) }));
-  }, [resolvedCells, resolvedClashes, resolvedSiteGrouping, lockedSet]);
+    return [...byKey.values()].map((r) => ({
+      ...r,
+      clashing: clashingKeys.has(r.key),
+      manual: manualKeys.has(r.key),
+    }));
+  }, [resolvedCells, resolvedClashes, resolvedSiteGrouping, planCells, lockedSet]);
+
+  /** Number of sites whose PCIs differ from the solver plan (badge on Reset to solver plan). */
+  const manualSiteCount = useMemo(() => step7Sites.filter((r) => r.manual).length, [step7Sites]);
 
   /** Step 7 site rows narrowed by the search bar (site name / TX_ID / band). Order is preserved. */
   const filteredStep7Sites = useMemo(() => {
@@ -2899,19 +2937,29 @@ export default function HomeClient() {
                       </span>
                     </Button>
                   </CollapsibleTrigger>
-                  {manualPlan && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        setManualPlan(null);
-                        setManualRotateMsg(null);
-                        setManualRotations([]);
-                      }}
-                    >
-                      Reset to solver plan
-                    </Button>
-                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setManualPlan(null);
+                      setManualRotateMsg(null);
+                      setManualRotations([]);
+                    }}
+                    className={`gap-1.5 ${
+                      manualSiteCount > 0
+                        ? "border-destructive/60 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                        : ""
+                    }`}
+                    title="Cancel every manual site rotation and return all sites to the solver plan"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Reset to solver plan
+                    {manualSiteCount > 0 && (
+                      <Badge variant="destructive" className="ml-0.5">
+                        {manualSiteCount}
+                      </Badge>
+                    )}
+                  </Button>
                 </div>
                 <CollapsibleContent className="mt-2">
                   <div className="space-y-2">
@@ -2920,15 +2968,17 @@ export default function HomeClient() {
                       PCIs of that site&apos;s unlocked sectors by one step clockwise (each sector
                       takes the next sector&apos;s PCI) or in reverse (each takes the previous one).
                       Both buttons are always enabled; a site with fewer than two unlocked sectors
-                      explains why it cannot rotate instead. <strong>Reset</strong> restores that
-                      site&apos;s sectors to the solver default PCIs and cancels manual rotations
-                      for that site only (other sites keep their manual rotations). Sectors locked
-                      in Step 5 keep their PCI. After every rotation or reset the Mod3 clashes and
-                      groups are recalculated and the map above updates — manual rotation can also
-                      create a new clash, so rotate again or reset if the count goes up. Site rows
-                      keep a fixed order; only their PCIs and status update in place — and the
-                      change is reflected in Step 5 (current PCI), Step 6 (suggestions/exports) and
-                      Step 7 (map).
+                      explains why it cannot rotate instead. <strong>Reset</strong> in a row
+                      restores that site&apos;s sectors to the solver default PCIs and cancels
+                      manual rotations for that site only (other sites keep their manual rotations);
+                      rows with manual changes are tinted and marked <em>Manually rotated</em>.{" "}
+                      <strong>Reset to solver plan</strong> at the top cancels every site&apos;s
+                      manual rotation. Sectors locked in Step 5 keep their PCI. After every rotation
+                      or reset the Mod3 clashes and groups are recalculated and the map above
+                      updates — manual rotation can also create a new clash, so rotate again or
+                      reset if the count goes up. Site rows keep a fixed order; only their PCIs and
+                      status update in place — and the change is reflected in Step 5 (current PCI),
+                      Step 6 (suggestions/exports) and Step 7 (map).
                     </p>
                     {manualRotateMsg && (
                       <p aria-live="polite" className="text-xs text-muted-foreground">

@@ -122,10 +122,12 @@ Everything runs **entirely in the browser** — no server, no data upload.
   than two unlocked sectors explain why they cannot rotate. Each site row has a
   **Reset** button that restores that site's sectors to the solver default PCIs
   and cancels manual rotations for that site only (other sites keep theirs),
-  recalculating the clashes. Rotations and resets apply instantly and are
+  recalculating the clashes; rows with manual changes are tinted and marked
+  _Manually rotated_, and the header **Reset to solver plan** button is always
+  visible (with a badge counting manually rotated sites) and cancels every
+  site's manual rotation at once. Rotations and resets apply instantly and are
   reflected in Step 5 (current PCI), Step 6 (per-cell before → after PCI/Mod3
-  rotation details and exports) and Step 7 (map). The header **Reset to solver
-  plan** button undoes every site's manual rotation. The table is
+  rotation details and exports) and Step 7 (map). The table is
   collapsible (open by default), shows all sites at full height, and site rows
   keep a fixed order — rotating updates a row in place, never moves it
 - **Find another solution** (Steps 6 and 7): re-runs the solver re-rotating the
