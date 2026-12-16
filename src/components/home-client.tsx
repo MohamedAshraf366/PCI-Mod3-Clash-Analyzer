@@ -34,6 +34,7 @@ import {
   MOD3_COLORS,
   SAMPLE_CSV,
   explainUnresolvedClash,
+  groupBySite,
   pairKey,
   parseSites,
   parseSitesChunked,
@@ -41,7 +42,6 @@ import {
   rotateSiteCells,
   sectorPolygon,
   sectorCenter,
-  siteGroupKey,
 } from "@/lib/mod3";
 
 const ClashMap = lazy(() => import("@/components/ClashMap"));
@@ -553,19 +553,25 @@ export default function HomeClient() {
    * Sites listed in Step 7 for manual rotation. Rows keep the file order of
    * their first sector and are NEVER re-sorted, so rotating a site updates its
    * PCIs/status in place without the row jumping to a different position.
+   * Columns are grouped as total physical sites (shared site name, else shared
+   * BTS id, else co-location) rather than one row per cell.
    */
+  const resolvedSiteGrouping = useMemo(() => groupBySite(resolvedCells), [resolvedCells]);
+
   const step7Sites = useMemo(() => {
     const clashingKeys = new Set<string>();
     for (const c of resolvedClashes) {
-      clashingKeys.add(siteGroupKey(c.a));
-      clashingKeys.add(siteGroupKey(c.b));
+      const ka = resolvedSiteGrouping.keyByCellId.get(c.a.id);
+      const kb = resolvedSiteGrouping.keyByCellId.get(c.b.id);
+      if (ka) clashingKeys.add(ka);
+      if (kb) clashingKeys.add(kb);
     }
     const byKey = new Map<
       string,
       { key: string; site: string; bands: string[]; cells: Cell[]; movable: number }
     >();
     for (const c of resolvedCells) {
-      const key = siteGroupKey(c);
+      const key = resolvedSiteGrouping.keyByCellId.get(c.id) ?? `cell:${c.id}`;
       let row = byKey.get(key);
       if (!row) {
         row = { key, site: c.site, bands: [], cells: [], movable: 0 };
@@ -576,7 +582,7 @@ export default function HomeClient() {
       if (!lockedSet.has(c.id)) row.movable++;
     }
     return [...byKey.values()].map((r) => ({ ...r, clashing: clashingKeys.has(r.key) }));
-  }, [resolvedCells, resolvedClashes, lockedSet]);
+  }, [resolvedCells, resolvedClashes, resolvedSiteGrouping, lockedSet]);
 
   /** Step 7 site rows narrowed by the search bar (site name / TX_ID / band). Order is preserved. */
   const filteredStep7Sites = useMemo(() => {

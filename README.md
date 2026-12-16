@@ -106,10 +106,12 @@ Everything runs **entirely in the browser** — no server, no data upload.
   drop while the no-new-clash guarantee and deterministic variants stay intact
 - Side-by-side **after-solve map** with changed sectors, remaining clashes, and
   explanations for conflicts that cannot be auto-fixed
-- **Manual site rotation in Step 7**: every site is listed by name (with a
-  search bar over site name / TX_ID / band) with **Rotate ↻ / Reverse ↺**
-  buttons (always enabled) that cycle that site's unlocked sectors' PCIs by
-  one step clockwise or in reverse (Step 5 locked sectors stay fixed), then
+- **Manual site rotation in Step 7**: every physical site is listed **as one
+  total site row** (grouped by repeated site name, else shared LNBTS/MRBTS,
+  else co-location — never one row per cell) with a search bar over site name /
+  TX_ID / band and **Rotate ↻ / Reverse ↺** buttons (always enabled) that cycle
+  that site's unlocked sectors' PCIs by one step clockwise or in reverse (Step 5
+  locked sectors stay fixed), then
   recalculate the Mod 3 clashes/groups for the rotated plan; sites with fewer
   than two unlocked sectors explain why they cannot rotate. Rotations apply
   instantly and are reflected in Step 5 (current PCI), Step 6 (suggestions and

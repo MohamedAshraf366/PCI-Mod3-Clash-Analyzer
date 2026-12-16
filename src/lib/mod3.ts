@@ -875,10 +875,60 @@ export function relationPairs(cells: Cell[], opts: ClashOptions): { a: string; b
   return out;
 }
 
-/** Physical-site grouping key used for same-site PCI rotation. */
+/** Best-effort single-cell site identifier (kept for callers that only have one cell). */
 export function siteGroupKey(c: Cell): string {
-  const k = `${c.lnbts || c.mrbts || c.site || ""}`.trim();
+  const k = `${c.site || c.lnbts || c.mrbts || ""}`.trim();
   return k || `@${c.lat.toFixed(5)},${c.lon.toFixed(5)}`;
+}
+
+export type SiteGrouping = {
+  keyByCellId: Map<string, string>;
+  cellsByKey: Map<string, Cell[]>;
+};
+
+/**
+ * Groups cells into total physical sites for rotation / lock scoring.
+ *
+ * A site table may carry the real site name in `site` while `lnbts`/`mrbts`
+ * happen to be per-cell values (or vice versa, e.g. an export where `site` is
+ * unique per row and only the BTS id repeats). So instead of trusting one
+ * column blindly, pick the first identifier that actually groups 2+ cells:
+ * shared site name -> shared LNBTS/MRBTS -> shared rounded coordinates.
+ * Single-sector sites still get their own group so the UI can explain that
+ * they cannot rotate, rather than merging unrelated cells.
+ */
+export function groupBySite(cells: Cell[]): SiteGrouping {
+  const siteOf = (c: Cell) => c.site.trim();
+  const btsOf = (c: Cell) => (c.lnbts || c.mrbts || "").trim();
+  const coordOf = (c: Cell) => `@${c.lat.toFixed(5)},${c.lon.toFixed(5)}`;
+  const siteCounts = new Map<string, number>();
+  const btsCounts = new Map<string, number>();
+  const coordCounts = new Map<string, number>();
+  for (const c of cells) {
+    const s = siteOf(c);
+    if (s) siteCounts.set(s, (siteCounts.get(s) ?? 0) + 1);
+    const b = btsOf(c);
+    if (b) btsCounts.set(b, (btsCounts.get(b) ?? 0) + 1);
+    const k = coordOf(c);
+    coordCounts.set(k, (coordCounts.get(k) ?? 0) + 1);
+  }
+  const keyByCellId = new Map<string, string>();
+  const cellsByKey = new Map<string, Cell[]>();
+  for (const c of cells) {
+    const s = siteOf(c);
+    const b = btsOf(c);
+    const k = coordOf(c);
+    let key: string;
+    if (s && (siteCounts.get(s) ?? 0) >= 2) key = `site:${s}`;
+    else if (b && (btsCounts.get(b) ?? 0) >= 2) key = `bts:${b}`;
+    else if ((coordCounts.get(k) ?? 0) >= 2) key = `coord:${k}`;
+    else key = `cell:${c.id}`;
+    keyByCellId.set(c.id, key);
+    const list = cellsByKey.get(key);
+    if (list) list.push(c);
+    else cellsByKey.set(key, [c]);
+  }
+  return { keyByCellId, cellsByKey };
 }
 
 /** Manual rotation direction: "cw" takes the next sector's PCI, "ccw" the previous one's. */
@@ -898,7 +948,11 @@ export function rotateSiteCells(
   direction: RotateDirection = "cw",
 ): Cell[] | null {
   const locked = new Set(lockedIds);
-  const movable = cells.filter((c) => siteGroupKey(c) === groupKey && !locked.has(c.id));
+  const grouping = groupBySite(cells);
+  let siteCells = grouping.cellsByKey.get(groupKey);
+  // Backwards-compatible fallback for callers passing a raw siteGroupKey().
+  if (!siteCells) siteCells = cells.filter((c) => siteGroupKey(c) === groupKey);
+  const movable = siteCells.filter((c) => !locked.has(c.id));
   if (movable.length < 2) return null;
   const n = movable.length;
   const nextPci = new Map(
@@ -1013,36 +1067,18 @@ export function suggestPciPlan(
 
   /**
    * Sectors grouped per physical site, so PCIs can be rotated within a site.
-   * Real exports do not always carry a usable LNBTS/site column (it can be blank
-   * or unique per row), which used to leave every group with a single sector and
-   * therefore produce zero suggestions. Co-located sectors (identical rounded
-   * coordinates) are treated as the same physical site in that case.
+   * A site table can carry usable site names, usable BTS ids, or neither (only
+   * co-located rows); groupBySite picks whichever identifier actually groups
+   * the site's sectors instead of splitting one site into per-cell rows.
    */
-  const siteKey = (c: Cell) => `${c.lnbts || c.mrbts || c.site || ""}`.trim();
-  const coordKey = (c: Cell) => `@${c.lat.toFixed(5)},${c.lon.toFixed(5)}`;
-  const primary = new Map<string, string[]>();
-  const coord = new Map<string, string[]>();
-  cells.forEach((c) => {
-    const k = siteKey(c);
-    if (k) {
-      if (!primary.has(k)) primary.set(k, []);
-      primary.get(k)!.push(c.id);
-    }
-    const ck = coordKey(c);
-    if (!coord.has(ck)) coord.set(ck, []);
-    coord.get(ck)!.push(c.id);
-  });
-  // Use the named-site group when it has something to rotate, else fall back to
-  // the co-location group.
+  const grouping = groupBySite(cells);
   const bySite = new Map<string, string[]>();
   const groupOf = new Map<string, string>();
-  cells.forEach((c) => {
-    const k = siteKey(c);
-    const named = k ? (primary.get(k) ?? []) : [];
-    const key = named.length >= 2 ? k : coordKey(c);
-    bySite.set(key, named.length >= 2 ? named : (coord.get(coordKey(c)) ?? []));
-    groupOf.set(c.id, key);
-  });
+  for (const [key, groupCells] of grouping.cellsByKey) {
+    const ids = groupCells.map((c) => c.id);
+    bySite.set(key, ids);
+    for (const id of ids) groupOf.set(id, key);
+  }
 
   const changed = new Set<string>();
   const notes = new Map<string, string>();
@@ -1687,11 +1723,10 @@ export function explainUnresolvedClash(
   rotationOnly = true,
   lockedIds: string[] = [],
 ): string {
-  const siteKey = (c: Cell) => `${c.lnbts || c.mrbts || c.site || ""}`.trim();
-  const coordKey = (c: Cell) => `@${c.lat.toFixed(5)},${c.lon.toFixed(5)}`;
+  const grouping = groupBySite(cells);
   const sectorCount = (c: Cell) => {
-    const named = siteKey(c) ? cells.filter((x) => siteKey(x) === siteKey(c)).length : 0;
-    return named >= 2 ? named : cells.filter((x) => coordKey(x) === coordKey(c)).length;
+    const key = grouping.keyByCellId.get(c.id);
+    return (key && grouping.cellsByKey.get(key)?.length) || 1;
   };
   const na = sectorCount(clash.a);
   const nb = sectorCount(clash.b);
