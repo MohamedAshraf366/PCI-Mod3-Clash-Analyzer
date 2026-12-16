@@ -8,6 +8,8 @@ PDF, or KML for Google Earth.
 The heavy geometry and graph work (clash detection + PCI re-planning) runs in a
 Web Worker, so the UI stays responsive even with very large site tables.
 
+[![GitHub repository](https://img.shields.io/badge/GitHub-PCI--Mod3--Clash--Analyzer-181717?logo=github)](https://github.com/MohamedAshraf366/PCI-Mod3-Clash-Analyzer)
+
 ![Next.js](https://img.shields.io/badge/Next.js-15-black?logo=next.js)
 ![React](https://img.shields.io/badge/React-19-149eca?logo=react)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-v4-38bdf8?logo=tailwindcss)
@@ -150,6 +152,37 @@ Everything runs **entirely in the browser** — no server, no data upload.
   responsive
 - Strict TypeScript, ESLint + Prettier
 
+### Performance & solver accuracy
+
+- **Geometry cache**: the Mod3-independent relation graph, shared-tile index and
+  candidate grid are computed once per dataset + analysis options. Clash
+  analysis, re-planning, “Find another solution” and manual rotations reuse it,
+  and the Mod3-dependent clash/group pass is re-run only on that cached model.
+- **Solver refinement**: after the deterministic worklist hill-climb, a bounded
+  simulated-annealing pass explores sideways / same-site permutation moves while
+  hard-rejecting anything that would create a new Mod 3 clash. Free mode also
+  skips impossible PCI scans and evaluates pairwise swaps on an indexed graph.
+- **Responsive UI**: stale worker requests are coalesced, analysis is prioritised
+  ahead of re-plans, large maps are virtualised from the first fitted view, and
+  Step 7 rotation rows are memoised.
+
+Indicative timings from the synthetic benchmark (varies by machine):
+
+| Operation                                         | Before | After       |
+| ------------------------------------------------- | ------ | ----------- |
+| Warm clash analysis, ~2,000 cells                 | ~1.1 s | ~10–30 ms   |
+| Rotation-only re-plan + re-analysis, ~2,000 cells | ~4 s   | ~0.15–0.3 s |
+| Free-mode solve, 3,000 dense cells                | ~5.2 s | ~0.2–0.4 s  |
+
+The initial geometry build takes ~0.3–0.5 s for ~2,000 cells and runs in the
+worker, so it never blocks the UI.
+
+Accuracy and safety checks: differential geometry/analysis tests (20 randomized
+network/option combinations, 0 mismatches), lock/mode/no-new-clash regression
+(102 cases, 0 new pairs), and deterministic variants all pass. On a 3,000-cell
+dense benchmark, rotation-only refinement reduced residual clashes from ~234
+(hill-climb only) to ~196 for the same base of 746 clashes.
+
 ---
 
 ## How to run
@@ -159,9 +192,11 @@ Everything runs **entirely in the browser** — no server, no data upload.
 - **Node.js 18.18+** (Node 20 LTS recommended)
 - **npm** (bundled with Node.js)
 
-### 1. Install dependencies
+### 1. Clone, install dependencies
 
 ```sh
+git clone https://github.com/MohamedAshraf366/PCI-Mod3-Clash-Analyzer.git
+cd PCI-Mod3-Clash-Analyzer
 npm install
 ```
 
@@ -286,7 +321,8 @@ src/
 5. **Re-plan**: rotate PCIs within each physical site to reduce conflicts
    (rotation-only by default; lowest-conflict 0–503 PCIs and cross-site swaps
    only when that toggle is off), skipping Step 5 locked sectors and always
-   re-scoring every neighbour relation so no new clash is introduced.
+   re-scoring every neighbour relation so no new clash is introduced, then
+   refine with a bounded no-new-clash simulated-annealing pass.
    Alternative plans re-rotate with a different seeded order.
 6. **Re-analyse** the resolved cells and present before/after maps, tables,
    and exports — with optional manual per-site rotation in Step 7, recalculated
