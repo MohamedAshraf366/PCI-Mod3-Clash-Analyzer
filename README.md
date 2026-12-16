@@ -314,11 +314,13 @@ src/
     client-only.tsx          SSR guard for browser-only components
     ui/                      Radix-based UI components
   hooks/
-    use-clash-worker.ts      Web Worker bridge (+ synchronous fallback)
+    use-clash-worker.ts      Web Worker bridge with latest-wins request queue (+ synchronous fallback)
     use-theme.ts             Light/dark theme persistence
     use-mobile.tsx           Mobile breakpoint hook
   lib/
-    mod3.ts                  Core clash detection, shared-area groups, PCI re-plan (rotation, locks, variants)
+    mod3.ts                  Core clash detection, shared-area groups, total-site grouping,
+                             PCI re-plan (rotation, locks, variants, SA refinement),
+                             geometry cache, per-site reset
     clash-worker.ts          Worker entry point (analyze + replan)
     read-table-file.ts       CSV/TSV/XLSX reading with progress
     read-kml.ts              KML/KMZ cell-identity (Point placemark) reading
