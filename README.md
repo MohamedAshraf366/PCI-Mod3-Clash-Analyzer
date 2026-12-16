@@ -98,6 +98,11 @@ Everything runs **entirely in the browser** — no server, no data upload.
 - Toggle **"Solve by rotating PCIs inside each site"** off to additionally allow
   the lowest-conflict PCI in 0–503 and cross-site swaps, still checked against
   every detected neighbour relation so fixes never create new clashes
+- **Step 6 rotation details**: every changed cell is listed with its before → after
+  PCI and Mod3, plus the action that moved it — site rotation, safe PCI
+  assignment, PCI swap, or manual Step 7 site rotation. Rotated sites are also
+  summarised per cell above the table, manual Step 7 rotations are itemised per
+  cell, and both the CSV and PDF exports include the action and change details
 - **No-new-clash guarantee**: a pair that did not already clash can never be
   made to clash, so the after-solve links are always a subset of the before ones
 - Worklist hill-climbing plus a bounded simulated-annealing refinement for
@@ -114,8 +119,9 @@ Everything runs **entirely in the browser** — no server, no data upload.
   locked sectors stay fixed), then
   recalculate the Mod 3 clashes/groups for the rotated plan; sites with fewer
   than two unlocked sectors explain why they cannot rotate. Rotations apply
-  instantly and are reflected in Step 5 (current PCI), Step 6 (suggestions and
-  exports) and Step 7 (map). "Reset to solver plan" undoes it. The table is
+  instantly and are reflected in Step 5 (current PCI), Step 6 (per-cell before →
+  after PCI/Mod3 rotation details and exports) and Step 7 (map). "Reset to solver
+  plan" undoes it. The table is
   collapsible (open by default), shows all sites at full height, and site rows
   keep a fixed order — rotating updates a row in place, never moves it
 - **Find another solution** (Steps 6 and 7): re-runs the solver re-rotating the

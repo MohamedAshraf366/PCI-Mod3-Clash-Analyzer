@@ -14,6 +14,7 @@ import {
   type ClashOptions,
   type PciSuggestion,
   type PerfStats,
+  type SuggestionAction,
 } from "./mod3";
 
 export type AnalyzeRequest = {
@@ -49,6 +50,8 @@ export type ReplanSuggestion = {
   clashCount: number;
   conflictsWith: string[];
   note: string;
+  /** How the solver moved this cell: same-site rotation, safe PCI or pair swap. */
+  action: SuggestionAction;
 };
 
 export type ReplanResponse = {
@@ -70,7 +73,10 @@ function handleAnalyze(req: AnalyzeRequest): AnalyzeResponse {
 /** Same logic the UI used to run inline: rotate PCIs inside each site (see ClashOptions.rotationOnly). */
 function handleReplan(req: ReplanRequest): ReplanResponse {
   let current = req.cells;
-  const notes = new Map<string, { clashCount: number; conflictsWith: string[]; note: string }>();
+  const notes = new Map<
+    string,
+    { clashCount: number; conflictsWith: string[]; note: string; action: SuggestionAction }
+  >();
 
   // Re-derive the clash list from the same cells/options the re-plan uses. The
   // caller used to pass it in, but that array could still describe the network
@@ -95,6 +101,7 @@ function handleReplan(req: ReplanRequest): ReplanResponse {
           clashCount: s.clashCount,
           conflictsWith: s.conflictsWith,
           note: s.note,
+          action: s.action,
         });
     });
   }
@@ -116,6 +123,7 @@ function handleReplan(req: ReplanRequest): ReplanResponse {
         note:
           n?.note ??
           `Rotate PCI inside site ${o.site}: ${o.pci} (Mod3 ${o.mod3}) → ${c.pci} (Mod3 ${c.mod3}).`,
+        action: n?.action ?? "rotate",
       };
     })
     .sort((a, b) => b.clashCount - a.clashCount);

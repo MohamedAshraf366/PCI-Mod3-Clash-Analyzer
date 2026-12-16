@@ -27,7 +27,8 @@ import { useClashWorker } from "@/hooks/use-clash-worker";
 import { TABLE_ACCEPT, readTableFile } from "@/lib/read-table-file";
 import { readKmlFile } from "@/lib/read-kml";
 import { POLYGON_FILE_ACCEPT, readPolygonFile } from "@/lib/read-polygon";
-import type { Cell, Clash, ClashGroup, RotateDirection } from "@/lib/mod3";
+import type { ReplanSuggestion } from "@/lib/clash-worker";
+import type { Cell, Clash, ClashGroup, RotateDirection, SuggestionAction } from "@/lib/mod3";
 import { ChevronDown, Github, Link2, Linkedin, Globe, Search, X } from "lucide-react";
 
 import {
@@ -102,6 +103,37 @@ type Step7SiteRow = {
   cells: Cell[];
   movable: number;
   clashing: boolean;
+};
+
+/** One cell's before → after PCI for a Step 7 manual site rotation click. */
+type ManualRotationCellChange = {
+  cellId: string;
+  cellName: string;
+  band: string;
+  fromPci: number;
+  toPci: number;
+  fromMod3: number;
+  toMod3: number;
+};
+
+/** One manual site-rotation action, kept so Step 6 can mention it per cell. */
+type ManualRotationRecord = {
+  siteKey: string;
+  siteName: string;
+  direction: RotateDirection;
+  cells: ManualRotationCellChange[];
+};
+
+/** Step 6 suggestion row, including Step 7 manual rotations on top of the solver plan. */
+type PlanSuggestion = Omit<ReplanSuggestion, "action"> & {
+  action: SuggestionAction | "manual-rotate";
+};
+
+const SUGGESTION_ACTION_LABEL: Record<PlanSuggestion["action"], string> = {
+  rotate: "Site rotation",
+  "manual-rotate": "Manual site rotation",
+  assign: "Safe PCI assignment",
+  swap: "PCI swap",
 };
 
 /**
@@ -504,10 +536,12 @@ export default function HomeClient() {
   } | null>(null);
   const [rotatingSite, setRotatingSite] = useState<string | null>(null);
   const [manualRotateMsg, setManualRotateMsg] = useState<string | null>(null);
+  const [manualRotations, setManualRotations] = useState<ManualRotationRecord[]>([]);
 
   useEffect(() => {
     setManualPlan(null);
     setManualRotateMsg(null);
+    setManualRotations([]);
   }, [replanResult]);
 
   const resolvedCells = manualPlan?.cells ?? planCells;
@@ -525,7 +559,32 @@ export default function HomeClient() {
         );
         return;
       }
-      const changedSectors = next.filter((c, i) => c.pci !== resolvedCells[i]?.pci).length;
+      const beforeById = new Map(resolvedCells.map((c) => [c.id, c]));
+      const stepCells: ManualRotationCellChange[] = [];
+      for (const c of next) {
+        const before = beforeById.get(c.id);
+        if (before && before.pci !== c.pci)
+          stepCells.push({
+            cellId: c.id,
+            cellName: c.cellName,
+            band: c.band,
+            fromPci: before.pci,
+            toPci: c.pci,
+            fromMod3: before.mod3,
+            toMod3: c.mod3,
+          });
+      }
+      const changedSectors = stepCells.length;
+      if (changedSectors)
+        setManualRotations((prev) => [
+          ...prev.slice(-49),
+          { siteKey: groupKey, siteName, direction, cells: stepCells },
+        ]);
+      const stepDetails = stepCells
+        .map(
+          (c) => `${c.cellName}: PCI ${c.fromPci} → ${c.toPci} (Mod3 ${c.fromMod3} → ${c.toMod3})`,
+        )
+        .join("; ");
       // Apply the rotated PCIs immediately so the table/map update on click, then
       // recalculate clashes asynchronously and replace the counts when ready.
       setManualPlan({ cells: next, clashes: resolvedClashes, groups: resolvedGroups });
@@ -535,7 +594,7 @@ export default function HomeClient() {
           setManualPlan({ cells: next, clashes: res.clashes, groups: res.groups });
           setManualRotateMsg(
             changedSectors
-              ? `Rotated site “${siteName}” ${direction === "cw" ? "clockwise ↻" : "reverse ↺"} — Mod3 clashes recalculated: ${res.clashes.length} pair(s) remain.`
+              ? `Rotated site “${siteName}” ${direction === "cw" ? "clockwise ↻" : "reverse ↺"} — ${stepDetails}. Mod3 clashes recalculated: ${res.clashes.length} pair(s) remain.`
               : `Rotated site “${siteName}”, but its unlocked sectors share identical PCI values, so no PCI visibly changed.`,
           );
         })
@@ -605,32 +664,104 @@ export default function HomeClient() {
   /**
    * Suggestions shown in Step 6 and used by exports. With no manual rotation this
    * is the solver plan; after a Step 7 manual rotation it is rebuilt from the
-   * rotated cells vs the originals, so Steps 5–7 and every export agree.
+   * rotated cells vs the originals, so Steps 5–7 and every export agree. Each row
+   * keeps how the PCI moved (rotation / assignment / swap) and any manual Step 7
+   * rotation, with before → after PCI and Mod3 for that cell.
    */
-  const effectiveSuggestions = useMemo(() => {
+  const effectiveSuggestions = useMemo<PlanSuggestion[]>(() => {
     const base = suggestions.filter((s) => !lockedSet.has(s.cell.id));
     if (!manualPlan) return base;
     const originalById = new Map(cells.map((c) => [c.id, c]));
+    const planById = new Map(planCells.map((c) => [c.id, c]));
     const solverById = new Map(base.map((s) => [s.cell.id, s]));
-    const out: typeof base = [];
-    for (const c of manualPlan.cells) {
+    const remainingConflicts = new Map<string, string[]>();
+    for (const cl of resolvedClashes) {
+      for (const [id, other] of [
+        [cl.a.id, cl.b.cellName],
+        [cl.b.id, cl.a.cellName],
+      ] as const) {
+        const list = remainingConflicts.get(id);
+        if (list) {
+          if (!list.includes(other)) list.push(other);
+        } else remainingConflicts.set(id, [other]);
+      }
+    }
+    const out: PlanSuggestion[] = [];
+    for (const c of resolvedCells) {
       const orig = originalById.get(c.id);
       if (!orig || orig.pci === c.pci) continue;
       const solver = solverById.get(c.id);
-      const manualNote = `Manual Step 7 site rotation: PCI ${orig.pci} → ${c.pci} (Mod3 ${orig.mod3} → ${c.mod3}).`;
+      const planCell = planById.get(c.id);
+      const manualChanged = !!planCell && planCell.pci !== c.pci;
+      const parts: string[] = [];
+      if (planCell && planCell.pci !== orig.pci) {
+        const solverKind = solver
+          ? SUGGESTION_ACTION_LABEL[solver.action].toLowerCase()
+          : "site rotation";
+        parts.push(
+          `Solver plan (${solverKind}): PCI ${orig.pci} → ${planCell.pci} (Mod3 ${orig.mod3} → ${planCell.mod3}).`,
+        );
+      }
+      if (manualChanged && planCell) {
+        parts.push(
+          `Manual Step 7 site rotation: PCI ${planCell.pci} → ${c.pci} (Mod3 ${planCell.mod3} → ${c.mod3}).`,
+        );
+      }
+      const conflicts = manualChanged
+        ? (remainingConflicts.get(c.id) ?? [])
+        : (solver?.conflictsWith ?? remainingConflicts.get(c.id) ?? []);
       out.push({
         cell: orig,
         oldPci: orig.pci,
         oldMod3: orig.mod3,
         newPci: c.pci,
         newMod3: c.mod3,
-        clashCount: solver?.clashCount ?? 0,
-        conflictsWith: solver?.conflictsWith ?? [],
-        note: solver && solver.newPci === c.pci ? solver.note : manualNote,
+        clashCount: manualChanged ? conflicts.length : (solver?.clashCount ?? conflicts.length),
+        conflictsWith: conflicts,
+        note:
+          parts.join(" ") ||
+          (solver && solver.newPci === c.pci
+            ? solver.note
+            : `PCI ${orig.pci} → ${c.pci} (Mod3 ${orig.mod3} → ${c.mod3}).`),
+        action: manualChanged ? "manual-rotate" : (solver?.action ?? "rotate"),
       });
     }
     return out.sort((a, b) => b.clashCount - a.clashCount);
-  }, [manualPlan, suggestions, cells, lockedSet]);
+  }, [manualPlan, planCells, suggestions, cells, resolvedCells, resolvedClashes, lockedSet]);
+
+  /**
+   * Site rotations included in the final plan, grouped per physical site, so
+   * Step 6 explicitly names every rotated cell with its before → after PCI.
+   */
+  const planRotationSummary = useMemo(() => {
+    const grouping = groupBySite(cells);
+    const sites = new Map<
+      string,
+      {
+        key: string;
+        site: string;
+        manual: boolean;
+        cells: { cellName: string; band: string; oldPci: number; newPci: number }[];
+      }
+    >();
+    for (const s of effectiveSuggestions) {
+      if (s.action !== "rotate" && s.action !== "manual-rotate") continue;
+      const key = grouping.keyByCellId.get(s.cell.id) ?? `cell:${s.cell.id}`;
+      let site = sites.get(key);
+      if (!site) {
+        site = { key, site: s.cell.site, manual: false, cells: [] };
+        sites.set(key, site);
+      }
+      if (s.action === "manual-rotate") site.manual = true;
+      site.cells.push({
+        cellName: s.cell.cellName,
+        band: s.cell.band,
+        oldPci: s.oldPci,
+        newPci: s.newPci ?? 0,
+      });
+    }
+    return [...sites.values()];
+  }, [effectiveSuggestions, cells]);
 
   /** Why each surviving clash couldn't be cleared by same-site PCI rotation. */
   const unresolvedReasons = useMemo(
@@ -1116,8 +1247,20 @@ export default function HomeClient() {
         doc.text("Suggested PCI re-plan", 14, 14);
         autoTable(doc, {
           startY: 20,
-          styles: { fontSize: 7 },
-          head: [["Site", "Sector", "Band", "Old PCI", "New PCI", "Mod3", "Conflicts with"]],
+          styles: { fontSize: 6.5 },
+          head: [
+            [
+              "Site",
+              "Sector",
+              "Band",
+              "Before PCI",
+              "After PCI",
+              "Mod3",
+              "Action",
+              "Change details",
+              "Conflicts with",
+            ],
+          ],
           body: effectiveSuggestions.map((s) => [
             s.cell.site,
             s.cell.cellName,
@@ -1125,6 +1268,8 @@ export default function HomeClient() {
             s.oldPci,
             s.newPci ?? "-",
             `${s.oldMod3} -> ${s.newMod3 ?? "-"}`,
+            SUGGESTION_ACTION_LABEL[s.action],
+            s.note,
             s.conflictsWith.join(", "),
           ]),
         });
@@ -1158,6 +1303,8 @@ export default function HomeClient() {
         "Old Mod3",
         "New PCI",
         "New Mod3",
+        "Action",
+        "Rotation / change details",
         "Clashes",
         "Conflicts with",
       ],
@@ -1169,6 +1316,8 @@ export default function HomeClient() {
         s.oldMod3,
         s.newPci ?? "-",
         s.newMod3 ?? "-",
+        SUGGESTION_ACTION_LABEL[s.action],
+        s.note,
         s.clashCount,
         s.conflictsWith.join(" | "),
       ]),
@@ -2432,6 +2581,11 @@ export default function HomeClient() {
                 {planVariant > 0 &&
                   ` Showing alternative solution #${planVariant + 1}: the cells were re-rotated with a different solver order/tie-breaking, under exactly the same rules.`}
               </p>
+              <p className="text-xs text-muted-foreground">
+                Every changed cell is listed below with its <strong>before → after PCI</strong> and
+                Mod3, plus the action that moved it: site rotation, safe PCI assignment, PCI swap,
+                or a manual Step 7 site rotation. Rotated sites are also summarised per cell.
+              </p>
               <div className="flex flex-wrap items-center gap-2 pb-1">
                 <Button size="sm" onClick={exportPlan} disabled={!effectiveSuggestions.length}>
                   PCI plan after resolve Mod3 clash CSV
@@ -2485,6 +2639,46 @@ export default function HomeClient() {
                 </Button>
               </div>
 
+              {planRotationSummary.length > 0 && (
+                <div className="rounded-lg border border-border/70 bg-surface-2/40 p-2 text-xs">
+                  <p className="font-medium">Site rotations included in this re-plan</p>
+                  <ul className="mt-1 space-y-1 text-muted-foreground">
+                    {planRotationSummary.map((site) => (
+                      <li key={site.key}>
+                        <strong className="text-foreground">{site.site}</strong>
+                        {site.manual ? " (includes manual Step 7 rotation)" : ""}:{" "}
+                        {site.cells
+                          .map(
+                            (c) =>
+                              `${c.cellName}${c.band ? ` [${c.band}]` : ""} PCI ${c.oldPci} → ${c.newPci}`,
+                          )
+                          .join(" · ")}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {manualRotations.length > 0 && (
+                <div className="rounded-lg border border-border/70 bg-surface-2/40 p-2 text-xs">
+                  <p className="font-medium">Manual site rotations applied in Step 7</p>
+                  <ul className="mt-1 space-y-1 text-muted-foreground">
+                    {manualRotations.map((rotation, idx) => (
+                      <li key={`${rotation.siteKey}-${idx}`}>
+                        <strong className="text-foreground">{rotation.siteName}</strong>{" "}
+                        {rotation.direction === "cw" ? "clockwise ↻" : "reverse ↺"}:{" "}
+                        {rotation.cells
+                          .map(
+                            (c) =>
+                              `${c.cellName} [${c.band}] PCI ${c.fromPci} → ${c.toPci} (Mod3 ${c.fromMod3} → ${c.toMod3})`,
+                          )
+                          .join("; ")}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               <div
                 className="panel max-h-[520px] overflow-auto focus-visible:ring-2 focus-visible:ring-ring"
                 tabIndex={0}
@@ -2507,13 +2701,16 @@ export default function HomeClient() {
                         Band
                       </th>
                       <th scope="col" className="p-2 text-left">
-                        Old PCI
+                        Before PCI
                       </th>
                       <th scope="col" className="p-2 text-left text-destructive">
-                        New PCI
+                        After PCI
                       </th>
                       <th scope="col" className="p-2 text-left">
-                        Mod3
+                        Mod3 before → after
+                      </th>
+                      <th scope="col" className="p-2 text-left">
+                        Action / rotation
                       </th>
                       <th scope="col" className="p-2 text-left">
                         Conflicts with
@@ -2523,7 +2720,7 @@ export default function HomeClient() {
                   <tbody>
                     {effectiveSuggestions.length === 0 && (
                       <tr>
-                        <td colSpan={7} className="p-4 text-center text-muted-foreground">
+                        <td colSpan={8} className="p-4 text-center text-muted-foreground">
                           {clashes.length
                             ? lockedIds.length
                               ? "No lower-conflict PCI assignment is available for the unlocked sectors with the current neighbour constraints (locked sectors from Step 5 never move)."
@@ -2554,6 +2751,12 @@ export default function HomeClient() {
                         <td className="p-2 font-semibold text-destructive">{s.newPci ?? "—"}</td>
                         <td className="p-2">
                           {s.oldMod3} → {s.newMod3 ?? "—"}
+                        </td>
+                        <td className="p-2 text-xs">
+                          <span className="font-medium">{SUGGESTION_ACTION_LABEL[s.action]}</span>
+                          {s.note && (
+                            <span className="mt-0.5 block text-muted-foreground">{s.note}</span>
+                          )}
                         </td>
                         <td className="p-2 text-xs text-muted-foreground">
                           {s.conflictsWith.join(", ")}
@@ -2630,6 +2833,7 @@ export default function HomeClient() {
                       onClick={() => {
                         setManualPlan(null);
                         setManualRotateMsg(null);
+                        setManualRotations([]);
                       }}
                     >
                       Reset to solver plan

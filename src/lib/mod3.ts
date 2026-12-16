@@ -836,6 +836,9 @@ export function analyzeClashes(
   };
 }
 
+/** How the solver moved a sector's PCI in the suggested re-plan. */
+export type SuggestionAction = "rotate" | "assign" | "swap";
+
 export type PciSuggestion = {
   cell: Cell;
   oldPci: number;
@@ -845,6 +848,8 @@ export type PciSuggestion = {
   clashCount: number;
   conflictsWith: string[];
   note: string;
+  /** "rotate" = same-site PCI rotation, "assign" = safe new PCI, "swap" = pair swap. */
+  action: SuggestionAction;
 };
 
 /**
@@ -1081,7 +1086,9 @@ export function suggestPciPlan(
   }
 
   const changed = new Set<string>();
-  const notes = new Map<string, string>();
+  const notes = new Map<string, { action: SuggestionAction; text: string }>();
+  const setNote = (id: string, action: SuggestionAction, text: string) =>
+    notes.set(id, { action, text });
 
   /** Final suggestion list for the sectors whose PCI actually moved. */
   const collect = (): PciSuggestion[] => {
@@ -1091,6 +1098,7 @@ export function suggestPciPlan(
       const orig = original.get(id)!;
       if (cell.pci === orig.pci) return;
       const nbrs = [...(neighbours.get(id) ?? [])].map((n) => byId.get(n)!).filter(Boolean);
+      const meta = notes.get(id);
       suggestions.push({
         cell: { ...cell, pci: orig.pci, mod3: orig.mod3 },
         oldPci: orig.pci,
@@ -1099,7 +1107,8 @@ export function suggestPciPlan(
         newMod3: cell.mod3,
         clashCount: nbrs.length,
         conflictsWith: nbrs.map((n) => n.cellName),
-        note: notes.get(id) ?? "",
+        note: meta?.text ?? "",
+        action: meta?.action ?? "rotate",
       });
     });
     return suggestions.sort((a, b) => b.clashCount - a.clashCount);
@@ -1234,8 +1243,9 @@ export function suggestPciPlan(
       const c = byId.get(id)!;
       if (current[i] === c.pci) return;
       changed.add(id);
-      notes.set(
+      setNote(
         id,
+        "rotate",
         `Rotate PCI inside site ${c.site}: PCI ${current[i]} → ${c.pci} (Mod3 ${
           current[i] % 3
         } → ${c.pci % 3}) — uses only PCI values already assigned to this site.`,
@@ -1419,8 +1429,9 @@ export function suggestPciPlan(
         const orig = original.get(c.id);
         if (!orig || c.pci === orig.pci) continue;
         changed.add(c.id);
-        notes.set(
+        setNote(
           c.id,
+          "rotate",
           `Rotate PCI inside site ${c.site}: PCI ${orig.pci} → ${c.pci} (Mod3 ${orig.mod3} → ${c.mod3}) — uses only PCI values already assigned to this site.`,
         );
       }
@@ -1534,8 +1545,9 @@ export function suggestPciPlan(
       cell.mod3 = ((best.pci % 3) + 3) % 3;
       assigned++;
       changed.add(id);
-      notes.set(
+      setNote(
         id,
+        "assign",
         `Assign safe PCI ${best.pci} to ${cell.cellName}: PCI ${orig.pci} → ${best.pci} (Mod3 ${orig.mod3} → ${cell.mod3}); checked against all detected neighbours.`,
       );
 
@@ -1698,8 +1710,9 @@ export function suggestPciPlan(
       if (!orig) return;
       changed.add(cell.id);
       const fromMod3 = ((from % 3) + 3) % 3;
-      notes.set(
+      setNote(
         cell.id,
+        "swap",
         `Swap PCIs between interfering sectors: ${cell.cellName} PCI ${from} → ${to} (Mod3 ${fromMod3} → ${((to % 3) + 3) % 3}). Changing both sectors together removes a conflict that no single-sector change could fix.`,
       );
     });

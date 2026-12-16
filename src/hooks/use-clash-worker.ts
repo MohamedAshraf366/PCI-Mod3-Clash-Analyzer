@@ -109,7 +109,12 @@ export function useClashWorker() {
           let current = req.cells;
           const notes = new Map<
             string,
-            { clashCount: number; conflictsWith: string[]; note: string }
+            {
+              clashCount: number;
+              conflictsWith: string[];
+              note: string;
+              action: ReplanSuggestion["action"];
+            }
           >();
           // Derive the clash list here (not from the caller) so a link added a
           // moment ago is always part of this re-plan. See handleReplan.
@@ -132,6 +137,7 @@ export function useClashWorker() {
                   clashCount: s.clashCount,
                   conflictsWith: s.conflictsWith,
                   note: s.note,
+                  action: s.action,
                 });
             });
           }
@@ -152,6 +158,7 @@ export function useClashWorker() {
                 note:
                   n?.note ??
                   `Rotate PCI inside site ${o.site}: ${o.pci} (Mod3 ${o.mod3}) → ${c.pci} (Mod3 ${c.mod3}).`,
+                action: n?.action ?? "rotate",
               };
             })
             .sort((a, b) => b.clashCount - a.clashCount);
