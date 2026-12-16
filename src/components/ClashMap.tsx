@@ -26,6 +26,12 @@ type Props = {
   drawShape?: DrawShape;
   /** Closed selection shape as [lat, lng] pairs. */
   selectionPath?: [number, number][] | null;
+  /**
+   * Identity of the loaded dataset (e.g. file name). The map auto-fits only when
+   * this changes (or on first load); every other change — filters, locks,
+   * rotations, polygon edits — keeps the user's last center and zoom.
+   */
+  fitKey?: string;
   onSelectionDrawn?: (path: [number, number][] | null) => void;
   /** Edited selection path while in "edit" mode (stays in edit mode). */
   onSelectionEdited?: (path: [number, number][]) => void;
@@ -125,6 +131,7 @@ export default function ClashMap({
   focusId = null,
   drawShape = null,
   selectionPath = null,
+  fitKey = "",
   onSelectionDrawn,
   onSelectionEdited,
   onEditDone,
@@ -147,7 +154,9 @@ export default function ClashMap({
   const editedRef = useRef(onSelectionEdited);
   const editDoneRef = useRef(onEditDone);
   const colorRef = useRef(onSetLinkColor);
-  const fittedRef = useRef<string>("");
+  const fittedRef = useRef(false);
+  const prevFitKeyRef = useRef(fitKey);
+  const lastFocusRef = useRef<string | null>(null);
   const [ready, setReady] = useState(false);
   const [viewport, setViewport] = useState(0);
 
@@ -190,13 +199,25 @@ export default function ClashMap({
     tileRef.current.setZIndex(0);
   }, [ready, mapType]);
 
-  // Pan to a cell when a table row is clicked.
+  // Pan to a cell when a table row is clicked — once per focus request, so later
+  // data changes never yank the user back after they have panned away.
   useEffect(() => {
-    if (!ready || !focusId || !mapRef.current) return;
+    if (!ready || !focusId || lastFocusRef.current === focusId || !mapRef.current) return;
     const c = cells.find((x) => x.id === focusId);
     if (!c) return;
+    lastFocusRef.current = focusId;
     mapRef.current.setView([c.lat, c.lon], Math.max(mapRef.current.getZoom(), 16));
   }, [ready, focusId, cells]);
+
+  // A new dataset (fitKey changed) may fit once; everything else keeps the
+  // user's last center/zoom. Declared before the sectors effect so the reset
+  // lands first on the same commit.
+  useEffect(() => {
+    if (prevFitKeyRef.current !== fitKey) {
+      prevFitKeyRef.current = fitKey;
+      fittedRef.current = false;
+    }
+  }, [fitKey]);
 
   // Click-to-draw selection tools.
   useEffect(() => {
@@ -488,8 +509,9 @@ export default function ClashMap({
     group.clearLayers();
     if (!cells.length) return;
 
-    const signature = cells.map((c) => c.id).join("|");
-    const shouldFit = fittedRef.current !== signature;
+    // Fit only on first load of a dataset — never re-fit on data changes, so the
+    // map stays exactly where the user last left it (center + zoom).
+    const shouldFit = !fittedRef.current;
 
     const VIRTUAL_THRESHOLD = 300;
     const view = map.getBounds();
@@ -638,7 +660,7 @@ export default function ClashMap({
     });
 
     if (shouldFit && bounds.isValid()) {
-      fittedRef.current = signature;
+      fittedRef.current = true;
       if (cells.length === 1) map.setView(bounds.getCenter(), 16);
       else {
         // Fit the main cluster: ignore stray rows far from the median position,

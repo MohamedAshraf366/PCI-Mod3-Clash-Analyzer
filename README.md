@@ -63,6 +63,10 @@ Everything runs **entirely in the browser** — no server, no data upload.
   (drawn or uploaded) can be modified with **Edit polygon**: drag points to move
   them, click an edge handle to add a point, right-click a point to delete it
 - Band / layer filter and multi-term site-name filter
+- **Stable map viewport**: after the first fit for a loaded file, the map keeps
+  your last center and zoom through every change (filters, locks, rotations,
+  polygon edits); a different file fits once on load, and clicking a row or
+  searching still jumps to that sector once
 - Map search that jumps to any site or cell
 - Full-screen map mode (Esc to exit)
 - Virtualised rendering for large datasets (>300 cells)

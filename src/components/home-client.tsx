@@ -1905,6 +1905,7 @@ export default function HomeClient() {
                       focusId={focusId}
                       drawShape={drawShape}
                       selectionPath={selectionPath}
+                      fitKey={fileName ?? ""}
                       onSelectionDrawn={(p) => {
                         setSelectionPath(p);
                         setDrawShape(null);
@@ -2699,6 +2700,7 @@ export default function HomeClient() {
                       focusId={focusId}
                       drawShape={null}
                       selectionPath={selectionPath}
+                      fitKey={fileName ?? ""}
                       onSelectionDrawn={() => {}}
                       degrees={resolvedDegrees}
                       linkWidth={linkWidth}
