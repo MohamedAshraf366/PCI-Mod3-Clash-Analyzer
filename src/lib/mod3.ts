@@ -972,6 +972,28 @@ export function rotateSiteCells(
 }
 
 /**
+ * Resets one site's sectors to the solver-plan PCIs (Step 7 per-site Reset),
+ * leaving any manual rotations on other sites untouched. Locked sectors are
+ * unchanged in both lists anyway. Returns null when this site already matches
+ * the solver plan.
+ */
+export function resetSiteCells(cells: Cell[], planCells: Cell[], groupKey: string): Cell[] | null {
+  const grouping = groupBySite(planCells);
+  const siteIds = new Set((grouping.cellsByKey.get(groupKey) ?? []).map((c) => c.id));
+  if (!siteIds.size) return null;
+  const planById = new Map(planCells.map((c) => [c.id, c]));
+  let changed = false;
+  const next = cells.map((c) => {
+    if (!siteIds.has(c.id)) return c;
+    const def = planById.get(c.id);
+    if (!def || def.pci === c.pci) return c;
+    changed = true;
+    return { ...c, pci: def.pci, mod3: def.mod3 };
+  });
+  return changed ? next : null;
+}
+
+/**
  * Iterative PCI re-plan.
  *
  * By default (`opts.rotationOnly !== false`) this is a pure **same-site PCI

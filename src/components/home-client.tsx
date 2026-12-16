@@ -40,6 +40,7 @@ import {
   parseSites,
   parseSitesChunked,
   pointInPolygon,
+  resetSiteCells,
   rotateSiteCells,
   sectorPolygon,
   sectorCenter,
@@ -143,13 +144,15 @@ const SUGGESTION_ACTION_LABEL: Record<PlanSuggestion["action"], string> = {
 const SiteRotateRow = memo(function SiteRotateRow({
   row,
   busy,
-  rotating,
+  activeAction,
   onRotate,
+  onReset,
 }: {
   row: Step7SiteRow;
   busy: boolean;
-  rotating: boolean;
+  activeAction: "rotate" | "reset" | null;
   onRotate: (key: string, site: string, direction: RotateDirection) => void;
+  onReset: (key: string, site: string) => void;
 }) {
   return (
     <tr className="border-t border-border/70 transition-colors hover:bg-surface-2/50">
@@ -174,7 +177,7 @@ const SiteRotateRow = memo(function SiteRotateRow({
             disabled={busy}
             title="Rotate this site's unlocked sectors' PCIs one step clockwise (each sector takes the next sector's PCI), then recalculate Mod3 clashes"
           >
-            {rotating ? "Rotating…" : "Rotate ↻"}
+            {activeAction === "rotate" ? "Rotating…" : "Rotate ↻"}
           </Button>
           <Button
             size="sm"
@@ -184,6 +187,15 @@ const SiteRotateRow = memo(function SiteRotateRow({
             title="Rotate this site's unlocked sectors' PCIs one step in reverse (each sector takes the previous sector's PCI), then recalculate Mod3 clashes"
           >
             Reverse ↺
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onReset(row.key, row.site)}
+            disabled={busy}
+            title="Reset this site's sectors to the solver default PCIs (cancels manual rotations for this site only), then recalculate Mod3 clashes"
+          >
+            {activeAction === "reset" ? "Resetting…" : "Reset"}
           </Button>
         </div>
       </td>
@@ -534,7 +546,10 @@ export default function HomeClient() {
     clashes: Clash[];
     groups: ClashGroup[];
   } | null>(null);
-  const [rotatingSite, setRotatingSite] = useState<string | null>(null);
+  const [siteAction, setSiteAction] = useState<{
+    key: string;
+    kind: "rotate" | "reset";
+  } | null>(null);
   const [manualRotateMsg, setManualRotateMsg] = useState<string | null>(null);
   const [manualRotations, setManualRotations] = useState<ManualRotationRecord[]>([]);
 
@@ -588,7 +603,7 @@ export default function HomeClient() {
       // Apply the rotated PCIs immediately so the table/map update on click, then
       // recalculate clashes asynchronously and replace the counts when ready.
       setManualPlan({ cells: next, clashes: resolvedClashes, groups: resolvedGroups });
-      setRotatingSite(groupKey);
+      setSiteAction({ key: groupKey, kind: "rotate" });
       runAnalyze(next, analyzeOpts, { coalesce: false })
         .then((res) => {
           setManualPlan({ cells: next, clashes: res.clashes, groups: res.groups });
@@ -603,9 +618,67 @@ export default function HomeClient() {
             `Rotated site “${siteName}”, but the Mod3 recalculation failed — clash counts may be stale.`,
           ),
         )
-        .finally(() => setRotatingSite(null));
+        .finally(() => setSiteAction(null));
     },
     [resolvedCells, resolvedClashes, resolvedGroups, lockedIds, analyzeOpts, runAnalyze],
+  );
+
+  /**
+   * Step 7 per-site Reset: restores this site's sectors to the solver-plan PCIs
+   * (cancelling manual rotations made to this site only) and recalculates the
+   * clashes while keeping any manual rotations on other sites intact.
+   */
+  const resetSiteByKey = useCallback(
+    (groupKey: string, siteName: string) => {
+      const next = resetSiteCells(resolvedCells, planCells, groupKey);
+      const hadHistory = manualRotations.some((r) => r.siteKey === groupKey);
+      if (hadHistory) setManualRotations((prev) => prev.filter((r) => r.siteKey !== groupKey));
+      if (!next) {
+        setManualRotateMsg(
+          hadHistory
+            ? `Cancelled manual rotation history for site “${siteName}” — its PCIs were already at the solver default.`
+            : `Site “${siteName}” is already at the solver default PCIs — nothing to reset.`,
+        );
+        return;
+      }
+      const planById = new Map(planCells.map((c) => [c.id, c]));
+      const stillManual = next.some((c) => {
+        const def = planById.get(c.id);
+        return def != null && def.pci !== c.pci;
+      });
+      if (!stillManual) {
+        // Every site is back on the solver plan, so no re-analysis is needed.
+        setManualPlan(null);
+        setManualRotateMsg(
+          `Reset site “${siteName}” to the solver default PCIs — all manual rotations are cancelled.`,
+        );
+        return;
+      }
+      setManualPlan({ cells: next, clashes: resolvedClashes, groups: resolvedGroups });
+      setSiteAction({ key: groupKey, kind: "reset" });
+      runAnalyze(next, analyzeOpts, { coalesce: false })
+        .then((res) => {
+          setManualPlan({ cells: next, clashes: res.clashes, groups: res.groups });
+          setManualRotateMsg(
+            `Reset site “${siteName}” to the solver default PCIs — Mod3 clashes recalculated: ${res.clashes.length} pair(s) remain.`,
+          );
+        })
+        .catch(() =>
+          setManualRotateMsg(
+            `Reset site “${siteName}”, but the Mod3 recalculation failed — clash counts may be stale.`,
+          ),
+        )
+        .finally(() => setSiteAction(null));
+    },
+    [
+      planCells,
+      resolvedCells,
+      resolvedClashes,
+      resolvedGroups,
+      manualRotations,
+      analyzeOpts,
+      runAnalyze,
+    ],
   );
 
   /**
@@ -2847,12 +2920,15 @@ export default function HomeClient() {
                       PCIs of that site&apos;s unlocked sectors by one step clockwise (each sector
                       takes the next sector&apos;s PCI) or in reverse (each takes the previous one).
                       Both buttons are always enabled; a site with fewer than two unlocked sectors
-                      explains why it cannot rotate instead. Sectors locked in Step 5 keep their
-                      PCI. After every rotation the Mod3 clashes and groups are recalculated and the
-                      map above updates — manual rotation can also create a new clash, so rotate
-                      again or reset if the count goes up. Site rows keep a fixed order; only their
-                      PCIs and status update in place — and the change is reflected in Step 5
-                      (current PCI), Step 6 (suggestions/exports) and Step 7 (map).
+                      explains why it cannot rotate instead. <strong>Reset</strong> restores that
+                      site&apos;s sectors to the solver default PCIs and cancels manual rotations
+                      for that site only (other sites keep their manual rotations). Sectors locked
+                      in Step 5 keep their PCI. After every rotation or reset the Mod3 clashes and
+                      groups are recalculated and the map above updates — manual rotation can also
+                      create a new clash, so rotate again or reset if the count goes up. Site rows
+                      keep a fixed order; only their PCIs and status update in place — and the
+                      change is reflected in Step 5 (current PCI), Step 6 (suggestions/exports) and
+                      Step 7 (map).
                     </p>
                     {manualRotateMsg && (
                       <p aria-live="polite" className="text-xs text-muted-foreground">
@@ -2898,7 +2974,7 @@ export default function HomeClient() {
                               Status
                             </th>
                             <th scope="col" className="p-2 text-right">
-                              Rotate
+                              Rotate / reset
                             </th>
                           </tr>
                         </thead>
@@ -2916,9 +2992,10 @@ export default function HomeClient() {
                             <SiteRotateRow
                               key={row.key}
                               row={row}
-                              busy={rotatingSite !== null}
-                              rotating={rotatingSite === row.key}
+                              busy={siteAction !== null}
+                              activeAction={siteAction?.key === row.key ? siteAction.kind : null}
                               onRotate={rotateSiteByKey}
+                              onReset={resetSiteByKey}
                             />
                           ))}
                         </tbody>
