@@ -500,6 +500,10 @@ export default function ClashMap({
     };
   }, [ready, drawShape, selectionPath]);
 
+  // Redraw on pan/zoom only while virtualisation is active (large datasets);
+  // small datasets keep all layers on the map and don't need to rebuild them.
+  const viewportTick = fittedRef.current && cells.length > 300 ? viewport : 0;
+
   // Sectors + clash links.
   useEffect(() => {
     const map = mapRef.current;
@@ -509,13 +513,39 @@ export default function ClashMap({
     group.clearLayers();
     if (!cells.length) return;
 
+    const bounds = L.latLngBounds([]);
+    for (const c of cells) bounds.extend([c.lat, c.lon]);
+
     // Fit only on first load of a dataset — never re-fit on data changes, so the
-    // map stays exactly where the user last left it (center + zoom).
+    // map stays exactly where the user last left it (center + zoom). Fitting
+    // first also lets the very first draw on a large dataset already virtualise
+    // to the visible viewport instead of creating every sector off-screen.
     const shouldFit = !fittedRef.current;
+    if (shouldFit && bounds.isValid()) {
+      fittedRef.current = true;
+      if (cells.length === 1) map.setView(bounds.getCenter(), 16);
+      else {
+        // Fit the main cluster: ignore stray rows far from the median position,
+        // otherwise a single bad coordinate zooms the map out to the whole globe.
+        const lats = cells.map((c) => c.lat).sort((a, b) => a - b);
+        const lons = cells.map((c) => c.lon).sort((a, b) => a - b);
+        const q = (arr: number[], p: number) =>
+          arr[Math.min(arr.length - 1, Math.floor(arr.length * p))];
+        const [latLo, latHi] = [q(lats, 0.02), q(lats, 0.98)];
+        const [lonLo, lonHi] = [q(lons, 0.02), q(lons, 0.98)];
+        const padLat = Math.max(0.01, (latHi - latLo) * 0.25);
+        const padLon = Math.max(0.01, (lonHi - lonLo) * 0.25);
+        const core = L.latLngBounds(
+          [latLo - padLat, lonLo - padLon],
+          [latHi + padLat, lonHi + padLon],
+        );
+        map.fitBounds(core.isValid() ? core : bounds, { padding: [48, 48] });
+      }
+    }
 
     const VIRTUAL_THRESHOLD = 300;
     const view = map.getBounds();
-    const virtualize = !shouldFit && cells.length > VIRTUAL_THRESHOLD;
+    const virtualize = cells.length > VIRTUAL_THRESHOLD;
     const visible = (lat: number, lng: number) => !virtualize || view.contains(L.latLng(lat, lng));
     const drawCells = virtualize ? cells.filter((c) => visible(c.lat, c.lon)) : cells;
 
@@ -524,8 +554,6 @@ export default function ClashMap({
       clashed.add(c.a.id);
       clashed.add(c.b.id);
     });
-
-    const bounds = L.latLngBounds([]);
 
     drawCells.forEach((c) => {
       const color = MOD3_COLORS[c.mod3];
@@ -592,8 +620,6 @@ export default function ClashMap({
         fillOpacity: 1,
         interactive: false,
       }).addTo(group);
-
-      bounds.extend([c.lat, c.lon]);
     });
 
     const drawClashes = virtualize
@@ -658,28 +684,6 @@ export default function ClashMap({
       });
       line.on("mouseover", () => line.openPopup());
     });
-
-    if (shouldFit && bounds.isValid()) {
-      fittedRef.current = true;
-      if (cells.length === 1) map.setView(bounds.getCenter(), 16);
-      else {
-        // Fit the main cluster: ignore stray rows far from the median position,
-        // otherwise a single bad coordinate zooms the map out to the whole globe.
-        const lats = drawCells.map((c) => c.lat).sort((a, b) => a - b);
-        const lons = drawCells.map((c) => c.lon).sort((a, b) => a - b);
-        const q = (arr: number[], p: number) =>
-          arr[Math.min(arr.length - 1, Math.floor(arr.length * p))];
-        const [latLo, latHi] = [q(lats, 0.02), q(lats, 0.98)];
-        const [lonLo, lonHi] = [q(lons, 0.02), q(lons, 0.98)];
-        const padLat = Math.max(0.01, (latHi - latLo) * 0.25);
-        const padLon = Math.max(0.01, (lonHi - lonLo) * 0.25);
-        const core = L.latLngBounds(
-          [latLo - padLat, lonLo - padLon],
-          [latHi + padLat, lonHi + padLon],
-        );
-        map.fitBounds(core.isValid() ? core : bounds, { padding: [48, 48] });
-      }
-    }
   }, [
     ready,
     cells,
@@ -688,7 +692,7 @@ export default function ClashMap({
     sectorRadius,
     linkMode,
     selectedIds,
-    viewport,
+    viewportTick,
     theme,
     degrees,
     drawShape,

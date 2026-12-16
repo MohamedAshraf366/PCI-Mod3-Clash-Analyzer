@@ -95,6 +95,70 @@ function errorTrace(error: unknown, context: Record<string, unknown> = {}): stri
   return lines.join("\n").slice(0, 8000);
 }
 
+type Step7SiteRow = {
+  key: string;
+  site: string;
+  bands: string[];
+  cells: Cell[];
+  movable: number;
+  clashing: boolean;
+};
+
+/**
+ * One row of the Step 7 manual-rotation table, memoised so typing in the site
+ * search or rotating one site does not rebuild every other row in large files.
+ */
+const SiteRotateRow = memo(function SiteRotateRow({
+  row,
+  busy,
+  rotating,
+  onRotate,
+}: {
+  row: Step7SiteRow;
+  busy: boolean;
+  rotating: boolean;
+  onRotate: (key: string, site: string, direction: RotateDirection) => void;
+}) {
+  return (
+    <tr className="border-t border-border/70 transition-colors hover:bg-surface-2/50">
+      <td className="p-2 font-medium">{row.site}</td>
+      <td className="p-2 text-xs text-muted-foreground">
+        {row.cells.length} · {row.bands.join(", ")}
+      </td>
+      <td className="p-2 text-xs">{row.cells.map((c) => `${c.cellName}=${c.pci}`).join(" · ")}</td>
+      <td className="p-2">
+        {row.clashing ? (
+          <Badge variant="destructive">Clashing</Badge>
+        ) : (
+          <span className="text-xs text-muted-foreground">Clear</span>
+        )}
+      </td>
+      <td className="p-2 text-right">
+        <div className="inline-flex flex-wrap justify-end gap-1.5">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onRotate(row.key, row.site, "cw")}
+            disabled={busy}
+            title="Rotate this site's unlocked sectors' PCIs one step clockwise (each sector takes the next sector's PCI), then recalculate Mod3 clashes"
+          >
+            {rotating ? "Rotating…" : "Rotate ↻"}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onRotate(row.key, row.site, "ccw")}
+            disabled={busy}
+            title="Rotate this site's unlocked sectors' PCIs one step in reverse (each sector takes the previous sector's PCI), then recalculate Mod3 clashes"
+          >
+            Reverse ↺
+          </Button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export default function HomeClient() {
   const { theme, toggleTheme } = useTheme();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -357,6 +421,7 @@ export default function HomeClient() {
   const [reasonsOpen, setReasonsOpen] = useState(false);
   /** Step 7 manual-rotation table: collapsible and open by default. */
   const [manualRotateOpen, setManualRotateOpen] = useState(true);
+  const [siteRotateSearch, setSiteRotateSearch] = useState("");
 
   // Header is sticky in normal flow — no manual height offset needed.
 
@@ -449,27 +514,40 @@ export default function HomeClient() {
   const resolvedClashes = manualPlan?.clashes ?? planClashes;
   const resolvedGroups = manualPlan?.groups ?? planGroups;
 
-  const rotateSiteByKey = (groupKey: string, siteName: string, direction: RotateDirection) => {
-    const next = rotateSiteCells(resolvedCells, groupKey, lockedIds, direction);
-    if (!next) {
-      // Enabled in all cases: explain instead of a silently dead button. A site
-      // needs at least two unlocked sectors to rotate PCIs among themselves.
-      setManualRotateMsg(
-        `Site “${siteName}” cannot rotate: fewer than two unlocked sectors in scope (single-sector site, or the rest are locked in Step 5). Its PCI is unchanged.`,
-      );
-      return;
-    }
-    setRotatingSite(groupKey);
-    runAnalyze(next, analyzeOpts)
-      .then((res) => {
-        setManualPlan({ cells: next, clashes: res.clashes, groups: res.groups });
+  const rotateSiteByKey = useCallback(
+    (groupKey: string, siteName: string, direction: RotateDirection) => {
+      const next = rotateSiteCells(resolvedCells, groupKey, lockedIds, direction);
+      if (!next) {
+        // Enabled in all cases: explain instead of a silently dead button. A site
+        // needs at least two unlocked sectors to rotate PCIs among themselves.
         setManualRotateMsg(
-          `Rotated site “${siteName}” ${direction === "cw" ? "clockwise ↻" : "reverse ↺"} — Mod3 clashes recalculated: ${res.clashes.length} pair(s) remain.`,
+          `Site “${siteName}” cannot rotate: fewer than two unlocked sectors in scope (single-sector site, or the rest are locked in Step 5). Its PCI is unchanged.`,
         );
-      })
-      .catch(() => undefined)
-      .finally(() => setRotatingSite(null));
-  };
+        return;
+      }
+      const changedSectors = next.filter((c, i) => c.pci !== resolvedCells[i]?.pci).length;
+      // Apply the rotated PCIs immediately so the table/map update on click, then
+      // recalculate clashes asynchronously and replace the counts when ready.
+      setManualPlan({ cells: next, clashes: resolvedClashes, groups: resolvedGroups });
+      setRotatingSite(groupKey);
+      runAnalyze(next, analyzeOpts, { coalesce: false })
+        .then((res) => {
+          setManualPlan({ cells: next, clashes: res.clashes, groups: res.groups });
+          setManualRotateMsg(
+            changedSectors
+              ? `Rotated site “${siteName}” ${direction === "cw" ? "clockwise ↻" : "reverse ↺"} — Mod3 clashes recalculated: ${res.clashes.length} pair(s) remain.`
+              : `Rotated site “${siteName}”, but its unlocked sectors share identical PCI values, so no PCI visibly changed.`,
+          );
+        })
+        .catch(() =>
+          setManualRotateMsg(
+            `Rotated site “${siteName}”, but the Mod3 recalculation failed — clash counts may be stale.`,
+          ),
+        )
+        .finally(() => setRotatingSite(null));
+    },
+    [resolvedCells, resolvedClashes, resolvedGroups, lockedIds, analyzeOpts, runAnalyze],
+  );
 
   /**
    * Sites listed in Step 7 for manual rotation. Rows keep the file order of
@@ -499,6 +577,54 @@ export default function HomeClient() {
     }
     return [...byKey.values()].map((r) => ({ ...r, clashing: clashingKeys.has(r.key) }));
   }, [resolvedCells, resolvedClashes, lockedSet]);
+
+  /** Step 7 site rows narrowed by the search bar (site name / TX_ID / band). Order is preserved. */
+  const filteredStep7Sites = useMemo(() => {
+    const q = siteRotateSearch.trim().toLowerCase();
+    if (!q) return step7Sites;
+    return step7Sites.filter(
+      (r) =>
+        r.site.toLowerCase().includes(q) ||
+        r.bands.some((b) => b.toLowerCase().includes(q)) ||
+        r.cells.some((c) => c.cellName.toLowerCase().includes(q)),
+    );
+  }, [step7Sites, siteRotateSearch]);
+
+  /** Current (after-solve) PCI per cell id, for Step 5's PCI column. */
+  const resolvedPciById = useMemo(
+    () => new Map(resolvedCells.map((c) => [c.id, c.pci])),
+    [resolvedCells],
+  );
+
+  /**
+   * Suggestions shown in Step 6 and used by exports. With no manual rotation this
+   * is the solver plan; after a Step 7 manual rotation it is rebuilt from the
+   * rotated cells vs the originals, so Steps 5–7 and every export agree.
+   */
+  const effectiveSuggestions = useMemo(() => {
+    const base = suggestions.filter((s) => !lockedSet.has(s.cell.id));
+    if (!manualPlan) return base;
+    const originalById = new Map(cells.map((c) => [c.id, c]));
+    const solverById = new Map(base.map((s) => [s.cell.id, s]));
+    const out: typeof base = [];
+    for (const c of manualPlan.cells) {
+      const orig = originalById.get(c.id);
+      if (!orig || orig.pci === c.pci) continue;
+      const solver = solverById.get(c.id);
+      const manualNote = `Manual Step 7 site rotation: PCI ${orig.pci} → ${c.pci} (Mod3 ${orig.mod3} → ${c.mod3}).`;
+      out.push({
+        cell: orig,
+        oldPci: orig.pci,
+        oldMod3: orig.mod3,
+        newPci: c.pci,
+        newMod3: c.mod3,
+        clashCount: solver?.clashCount ?? 0,
+        conflictsWith: solver?.conflictsWith ?? [],
+        note: solver && solver.newPci === c.pci ? solver.note : manualNote,
+      });
+    }
+    return out.sort((a, b) => b.clashCount - a.clashCount);
+  }, [manualPlan, suggestions, cells, lockedSet]);
 
   /** Why each surviving clash couldn't be cleared by same-site PCI rotation. */
   const unresolvedReasons = useMemo(
@@ -722,17 +848,21 @@ export default function HomeClient() {
       });
       await nextFrame();
       const analyzeStarted = performance.now();
-      const { perf } = await runAnalyze(parsed.cells, {
-        radiusM: dRadius,
-        beamwidth: dBeamwidth,
-        facingOnly,
-        sameBandOnly,
-        ignoreSameSite,
-        coverageM: dSectorRadius,
-        tileM: dTileM,
-        addedPairs: [],
-        removedPairs: [],
-      });
+      const { perf } = await runAnalyze(
+        parsed.cells,
+        {
+          radiusM: dRadius,
+          beamwidth: dBeamwidth,
+          facingOnly,
+          sameBandOnly,
+          ignoreSameSite,
+          coverageM: dSectorRadius,
+          tileM: dTileM,
+          addedPairs: [],
+          removedPairs: [],
+        },
+        { coalesce: false },
+      );
       if (ctrl.signal.aborted) return;
       setMetrics((m) => ({
         ...m,
@@ -974,7 +1104,7 @@ export default function HomeClient() {
         });
       }
 
-      if (suggestions.length) {
+      if (effectiveSuggestions.length) {
         doc.addPage("a4", "landscape");
         doc.setFontSize(12);
         doc.text("Suggested PCI re-plan", 14, 14);
@@ -982,7 +1112,7 @@ export default function HomeClient() {
           startY: 20,
           styles: { fontSize: 7 },
           head: [["Site", "Sector", "Band", "Old PCI", "New PCI", "Mod3", "Conflicts with"]],
-          body: suggestions.map((s) => [
+          body: effectiveSuggestions.map((s) => [
             s.cell.site,
             s.cell.cellName,
             s.cell.band,
@@ -1004,7 +1134,7 @@ export default function HomeClient() {
           cells: cells.length,
           clashes: clashes.length,
           groups: groups.length,
-          suggestions: suggestions.length,
+          suggestions: effectiveSuggestions.length,
         }),
       });
     } finally {
@@ -1025,7 +1155,7 @@ export default function HomeClient() {
         "Clashes",
         "Conflicts with",
       ],
-      ...suggestions.map((s) => [
+      ...effectiveSuggestions.map((s) => [
         s.cell.site,
         s.cell.cellName,
         s.cell.band,
@@ -1735,7 +1865,7 @@ export default function HomeClient() {
               <Stat label="Cells" value={cells.length} />
               <Stat label="Clash pairs" value={clashes.length} />
               <Stat label="Same-PCI pairs" value={clashes.filter((c) => c.type === "pci").length} />
-              <Stat label="Sectors to re-plan" value={suggestions.length} />
+              <Stat label="Sectors to re-plan" value={effectiveSuggestions.length} />
               <Stat label="3-way+ groups" value={groups.length} />
             </div>
 
@@ -2223,6 +2353,8 @@ export default function HomeClient() {
                     )}
                     {lockRows.slice(0, 2000).map((c) => {
                       const isLocked = lockedSet.has(c.id);
+                      const currentPci = resolvedPciById.get(c.id) ?? c.pci;
+                      const currentMod3 = ((currentPci % 3) + 3) % 3;
                       return (
                         <tr
                           key={c.id}
@@ -2247,15 +2379,15 @@ export default function HomeClient() {
                           </td>
                           <td className="p-2">{c.cellName}</td>
                           <td className="p-2">{c.band}</td>
-                          <td className="p-2">{c.pci}</td>
+                          <td className="p-2">{currentPci}</td>
                           <td className="p-2">
                             <span className="inline-flex items-center gap-1.5">
                               <span
                                 aria-hidden="true"
                                 className="h-3 w-3 rounded-sm"
-                                style={{ background: MOD3_COLORS[c.mod3] }}
+                                style={{ background: MOD3_COLORS[currentMod3] }}
                               />
-                              {c.mod3}
+                              {currentMod3}
                             </span>
                           </td>
                           <td className="p-2">
@@ -2295,7 +2427,7 @@ export default function HomeClient() {
                   ` Showing alternative solution #${planVariant + 1}: the cells were re-rotated with a different solver order/tie-breaking, under exactly the same rules.`}
               </p>
               <div className="flex flex-wrap items-center gap-2 pb-1">
-                <Button size="sm" onClick={exportPlan} disabled={!suggestions.length}>
+                <Button size="sm" onClick={exportPlan} disabled={!effectiveSuggestions.length}>
                   PCI plan after resolve Mod3 clash CSV
                 </Button>
                 <Button
@@ -2383,7 +2515,7 @@ export default function HomeClient() {
                     </tr>
                   </thead>
                   <tbody>
-                    {suggestions.filter((s) => !lockedSet.has(s.cell.id)).length === 0 && (
+                    {effectiveSuggestions.length === 0 && (
                       <tr>
                         <td colSpan={7} className="p-4 text-center text-muted-foreground">
                           {clashes.length
@@ -2394,36 +2526,34 @@ export default function HomeClient() {
                         </td>
                       </tr>
                     )}
-                    {suggestions
-                      .filter((s) => !lockedSet.has(s.cell.id))
-                      .map((s) => (
-                        <tr
-                          key={s.cell.id}
-                          tabIndex={0}
-                          onClick={() => setFocusId(s.cell.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              setFocusId(s.cell.id);
-                            }
-                          }}
-                          className="cursor-pointer border-t border-border/70 transition-colors hover:bg-surface-2/50"
-                        >
-                          <th scope="row" className="p-2 text-left font-medium">
-                            {s.cell.site}
-                          </th>
-                          <td className="p-2">{s.cell.cellName}</td>
-                          <td className="p-2">{s.cell.band}</td>
-                          <td className="p-2">{s.oldPci}</td>
-                          <td className="p-2 font-semibold text-destructive">{s.newPci ?? "—"}</td>
-                          <td className="p-2">
-                            {s.oldMod3} → {s.newMod3 ?? "—"}
-                          </td>
-                          <td className="p-2 text-xs text-muted-foreground">
-                            {s.conflictsWith.join(", ")}
-                          </td>
-                        </tr>
-                      ))}
+                    {effectiveSuggestions.map((s) => (
+                      <tr
+                        key={s.cell.id}
+                        tabIndex={0}
+                        onClick={() => setFocusId(s.cell.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setFocusId(s.cell.id);
+                          }
+                        }}
+                        className="cursor-pointer border-t border-border/70 transition-colors hover:bg-surface-2/50"
+                      >
+                        <th scope="row" className="p-2 text-left font-medium">
+                          {s.cell.site}
+                        </th>
+                        <td className="p-2">{s.cell.cellName}</td>
+                        <td className="p-2">{s.cell.band}</td>
+                        <td className="p-2">{s.oldPci}</td>
+                        <td className="p-2 font-semibold text-destructive">{s.newPci ?? "—"}</td>
+                        <td className="p-2">
+                          {s.oldMod3} → {s.newMod3 ?? "—"}
+                        </td>
+                        <td className="p-2 text-xs text-muted-foreground">
+                          {s.conflictsWith.join(", ")}
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>
@@ -2511,8 +2641,32 @@ export default function HomeClient() {
                       PCI. After every rotation the Mod3 clashes and groups are recalculated and the
                       map above updates — manual rotation can also create a new clash, so rotate
                       again or reset if the count goes up. Site rows keep a fixed order; only their
-                      PCIs and status update in place.
+                      PCIs and status update in place — and the change is reflected in Step 5
+                      (current PCI), Step 6 (suggestions/exports) and Step 7 (map).
                     </p>
+                    {manualRotateMsg && (
+                      <p aria-live="polite" className="text-xs text-muted-foreground">
+                        {manualRotateMsg}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        id="site-rotate-search"
+                        value={siteRotateSearch}
+                        onChange={(e) => setSiteRotateSearch(e.target.value)}
+                        placeholder="Search site name, TX_ID or band…"
+                        className="h-8 w-64"
+                        aria-label="Search sites to rotate"
+                      />
+                      {siteRotateSearch && (
+                        <Button size="sm" variant="ghost" onClick={() => setSiteRotateSearch("")}>
+                          Clear search
+                        </Button>
+                      )}
+                      <span className="text-xs text-muted-foreground">
+                        {filteredStep7Sites.length} of {step7Sites.length} sites
+                      </span>
+                    </div>
                     <div
                       className="panel"
                       role="region"
@@ -2539,64 +2693,27 @@ export default function HomeClient() {
                           </tr>
                         </thead>
                         <tbody>
-                          {step7Sites.length === 0 && (
+                          {filteredStep7Sites.length === 0 && (
                             <tr>
                               <td colSpan={5} className="p-4 text-center text-muted-foreground">
-                                Load a site table first — every site will be listed here.
+                                {step7Sites.length
+                                  ? "No site matches the search."
+                                  : "Load a site table first — every site will be listed here."}
                               </td>
                             </tr>
                           )}
-                          {step7Sites.map((row) => (
-                            <tr
+                          {filteredStep7Sites.map((row) => (
+                            <SiteRotateRow
                               key={row.key}
-                              className="border-t border-border/70 transition-colors hover:bg-surface-2/50"
-                            >
-                              <td className="p-2 font-medium">{row.site}</td>
-                              <td className="p-2 text-xs text-muted-foreground">
-                                {row.cells.length} · {row.bands.join(", ")}
-                              </td>
-                              <td className="p-2 text-xs">
-                                {row.cells.map((c) => `${c.cellName}=${c.pci}`).join(" · ")}
-                              </td>
-                              <td className="p-2">
-                                {row.clashing ? (
-                                  <Badge variant="destructive">Clashing</Badge>
-                                ) : (
-                                  <span className="text-xs text-muted-foreground">Clear</span>
-                                )}
-                              </td>
-                              <td className="p-2 text-right">
-                                <div className="inline-flex flex-wrap justify-end gap-1.5">
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    onClick={() => rotateSiteByKey(row.key, row.site, "cw")}
-                                    disabled={rotatingSite !== null}
-                                    title="Rotate this site's unlocked sectors' PCIs one step clockwise (each sector takes the next sector's PCI), then recalculate Mod3 clashes"
-                                  >
-                                    {rotatingSite === row.key ? "Rotating…" : "Rotate ↻"}
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    onClick={() => rotateSiteByKey(row.key, row.site, "ccw")}
-                                    disabled={rotatingSite !== null}
-                                    title="Rotate this site's unlocked sectors' PCIs one step in reverse (each sector takes the previous sector's PCI), then recalculate Mod3 clashes"
-                                  >
-                                    Reverse ↺
-                                  </Button>
-                                </div>
-                              </td>
-                            </tr>
+                              row={row}
+                              busy={rotatingSite !== null}
+                              rotating={rotatingSite === row.key}
+                              onRotate={rotateSiteByKey}
+                            />
                           ))}
                         </tbody>
                       </table>
                     </div>
-                    {manualRotateMsg && (
-                      <p aria-live="polite" className="text-xs text-muted-foreground">
-                        {manualRotateMsg}
-                      </p>
-                    )}
                     {manualPlan && (
                       <p aria-live="polite" className="text-xs text-muted-foreground">
                         Manual rotation applied — Mod3 clashes recalculated:{" "}

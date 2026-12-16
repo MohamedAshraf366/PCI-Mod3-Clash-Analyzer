@@ -69,7 +69,8 @@ Everything runs **entirely in the browser** — no server, no data upload.
   searching still jumps to that sector once
 - Map search that jumps to any site or cell
 - Full-screen map mode (Esc to exit)
-- Virtualised rendering for large datasets (>300 cells)
+- Virtualised rendering for large datasets (>300 cells); the initial fit is
+  computed before drawing so only sectors in the fitted view are created
 
 ### Clash detection
 
@@ -97,17 +98,22 @@ Everything runs **entirely in the browser** — no server, no data upload.
   every detected neighbour relation so fixes never create new clashes
 - **No-new-clash guarantee**: a pair that did not already clash can never be
   made to clash, so the after-solve links are always a subset of the before ones
-- Worklist hill-climbing for performance on large networks
+- Worklist hill-climbing plus a bounded simulated-annealing refinement for
+  same-site rotations: it can take sideways moves that escape local minima but
+  hard-rejects any move that would create a new Mod 3 clash, so residual clashes
+  drop while the no-new-clash guarantee and deterministic variants stay intact
 - Side-by-side **after-solve map** with changed sectors, remaining clashes, and
   explanations for conflicts that cannot be auto-fixed
-- **Manual site rotation in Step 7**: every site is listed by name with
-  **Rotate ↻ / Reverse ↺** buttons (always enabled) that cycle that site's
-  unlocked sectors' PCIs by one step clockwise or in reverse (Step 5 locked
-  sectors stay fixed), then recalculates the Mod 3 clashes/groups for the
-  rotated plan; sites with fewer than two unlocked sectors explain why they
-  cannot rotate. "Reset to solver plan" undoes it. The table is collapsible
-  (open by default), shows all sites at full height, and site rows keep a
-  fixed order — rotating updates a row in place, never moves it
+- **Manual site rotation in Step 7**: every site is listed by name (with a
+  search bar over site name / TX_ID / band) with **Rotate ↻ / Reverse ↺**
+  buttons (always enabled) that cycle that site's unlocked sectors' PCIs by
+  one step clockwise or in reverse (Step 5 locked sectors stay fixed), then
+  recalculate the Mod 3 clashes/groups for the rotated plan; sites with fewer
+  than two unlocked sectors explain why they cannot rotate. Rotations apply
+  instantly and are reflected in Step 5 (current PCI), Step 6 (suggestions and
+  exports) and Step 7 (map). "Reset to solver plan" undoes it. The table is
+  collapsible (open by default), shows all sites at full height, and site rows
+  keep a fixed order — rotating updates a row in place, never moves it
 - **Find another solution** (Steps 6 and 7): re-runs the solver re-rotating the
   cells with a different seeded site order and tie-breaking, which can land on
   a different valid plan; all rules (locks, rotation-only, no new Mod 3 clash)
@@ -129,9 +135,19 @@ Everything runs **entirely in the browser** — no server, no data upload.
 
 - Light/dark theme persisted in `localStorage`
 - Accessible controls (ARIA live regions, keyboard navigation, focus rings)
-- Off-main-thread analysis via Web Worker with synchronous fallback
+- Off-main-thread analysis via Web Worker with synchronous fallback and a
+  latest-wins request queue (stale slider/filter requests are coalesced, and
+  analysis runs ahead of queued re-plans)
 - Spatial bucket index that skips impossible pairs (O(n) instead of O(n²))
 - Cached beam samples and coverage tiles
+- One Mod 3-independent geometry model (relations, shared tiles, candidate
+  index) cached per dataset + analysis options and reused by clash analysis,
+  re-planning, “Find another solution” and manual Step 7 rotations
+- Map virtualisation fits the first view before drawing and only rebuilds
+  layers on pan/zoom for large datasets; panning/zooming on ≤300 cells never
+  redraws sectors
+- Memoised manual-rotation rows so searching/rotating large site lists stays
+  responsive
 - Strict TypeScript, ESLint + Prettier
 
 ---

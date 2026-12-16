@@ -280,11 +280,22 @@ function beamSamples(c: Cell, beamwidth: number, coverageM: number): [number, nu
   const pts: [number, number][] = [[c.lat, c.lon]];
   const rings = 8;
   const arcs = 10;
+  // Precompute the per-arc direction once instead of calling sin/cos for every
+  // sample; arithmetic matches project() exactly so tile/beam results are unchanged.
+  const latDen = 111320;
+  const lonDen = 111320 * Math.cos((c.lat * Math.PI) / 180) || 1;
+  const arcCos = new Float64Array(arcs + 1);
+  const arcSin = new Float64Array(arcs + 1);
+  for (let i = 0; i <= arcs; i++) {
+    const brg = c.azimuth - beamwidth / 2 + (beamwidth * i) / arcs;
+    const ang = (brg * Math.PI) / 180;
+    arcCos[i] = Math.cos(ang);
+    arcSin[i] = Math.sin(ang);
+  }
   for (let r = 1; r <= rings; r++) {
     const dist = (coverageM * r) / rings;
     for (let i = 0; i <= arcs; i++) {
-      const brg = c.azimuth - beamwidth / 2 + (beamwidth * i) / arcs;
-      pts.push(project(c.lat, c.lon, brg, dist));
+      pts.push([c.lat + (dist * arcCos[i]) / latDen, c.lon + (dist * arcSin[i]) / lonDen]);
     }
   }
   if (sampleCache.size > 20000) sampleCache.clear();
@@ -311,67 +322,238 @@ export type OverlapInfo = {
 };
 
 /** Cache of tile stamps, keyed by sector geometry + beam + grid settings. */
-const tileCache = new Map<string, string[]>();
+const tileCache = new Map<string, TileKey[]>();
 
-function sectorTiles(c: Cell, beamwidth: number, coverageM: number, tileM: number): string[] {
+/**
+ * Tile coordinates are packed into one safe integer while in range (covers all
+ * real tile sizes/coordinates), avoiding millions of short string allocations
+ * in the hot stamping loop. Keys are decoded back to the original "x:y" strings
+ * only for shared tiles that actually appear in results.
+ */
+const TILE_OFFSET = 1 << 25;
+const TILE_BASE = 1 << 26;
+type TileKey = number | string;
+
+function packTile(x: number, y: number): TileKey {
+  if (x > -TILE_OFFSET && x < TILE_OFFSET && y > -TILE_OFFSET && y < TILE_OFFSET)
+    return (x + TILE_OFFSET) * TILE_BASE + (y + TILE_OFFSET);
+  return `${x}:${y}`;
+}
+
+function unpackTile(key: TileKey): string {
+  if (typeof key === "string") return key;
+  const rem = key % TILE_BASE;
+  const x = Math.floor(key / TILE_BASE) - TILE_OFFSET;
+  const y = rem - TILE_OFFSET;
+  // Tile keys are "latTile:lonTile" (matching the original stamp format).
+  return `${y}:${x}`;
+}
+
+function sectorTiles(c: Cell, beamwidth: number, coverageM: number, tileM: number): TileKey[] {
   const ck = `${c.id}|${c.lat}|${c.lon}|${c.azimuth}|${beamwidth}|${coverageM}|${tileM}`;
   const hit = tileCache.get(ck);
   if (hit) return hit;
 
   const latStep = tileM / 111320;
   const lonStep = tileM / (111320 * Math.cos((c.lat * Math.PI) / 180) || 1);
-  const set = new Set<string>();
+  const set = new Set<TileKey>();
   for (const [la, lo] of beamSamples(c, beamwidth, coverageM))
-    set.add(`${Math.round(la / latStep)}:${Math.round(lo / lonStep)}`);
+    set.add(packTile(Math.round(lo / lonStep), Math.round(la / latStep)));
   const out = [...set];
   if (tileCache.size > 20000) tileCache.clear();
   tileCache.set(ck, out);
   return out;
 }
 
-/**
- * Builds a shared-coverage map: the ground is divided into small tiles and every
- * beam stamps the tiles it covers. Any tile touched by 2+ same-Mod3 sectors means
- * those sectors all interfere over the same area — this catches multi-sector
- * (3-way and more) clashes that a strict pairwise "facing" test misses.
- */
-function sharedAreaGroups(
+type GeoRelation = {
+  /** Indices into the geometry's cell array (i < j). */
+  i: number;
+  j: number;
+  d: number;
+  /** pairKey(a.id, b.id), precomputed for fast lookups. */
+  key: string;
+  /**
+   * Geometry relation category, independent of any Mod3 plan:
+   * 0 = within radius only, 1 = pointing at each other, 2 = co-sited/co-located,
+   * 3 = shared-coverage tiles, 4 = beam footprints overlap.
+   */
+  kind: 0 | 1 | 2 | 3 | 4;
+  facing: boolean;
+};
+
+type SharedTile = { key: string; idxs: number[] };
+
+/** Mod3-independent geometry of a cell set under one set of analysis options. */
+type GeometryModel = {
+  relations: GeoRelation[];
+  /** Tiles touched by 2+ cells, in first-seen order, cell indices ascending. */
+  sharedTiles: SharedTile[];
+  candidateCount: number;
+  tileM: number;
+};
+
+let geometryCache: { key: string; model: GeometryModel } | null = null;
+
+/** Order-independent 64-bit-ish fingerprint of everything the geometry depends on. */
+function geometrySignature(
   cells: Cell[],
-  beamwidth: number,
+  opts: ClashOptions,
   coverageM: number,
-  tileM = 30,
-): { pairs: Map<string, OverlapInfo>; groups: ClashGroup[] } {
-  const tiles = new Map<string, Set<number>>();
-
-  cells.forEach((c, idx) => {
-    for (const key of sectorTiles(c, beamwidth, coverageM, tileM)) {
-      if (!tiles.has(key)) tiles.set(key, new Set());
-      tiles.get(key)!.add(idx);
+  tileM: number,
+): string {
+  let h1 = 2166136261 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
+  const mixNum = (v: number) => {
+    // Separate numeric fields so values cannot run together.
+    h1 = Math.imul(h1 ^ (v | 0), 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ ((v / 4294967296) | 0), 0x85ebca6b) >>> 0;
+    h1 = (h1 + 374761393) >>> 0;
+  };
+  const mixStr = (s: string) => {
+    for (let k = 0; k < s.length; k++) {
+      const ch = s.charCodeAt(k);
+      h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
     }
-  });
+    h1 = Math.imul(h1 ^ 0x1f, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ 0x1f, 0x85ebca6b) >>> 0;
+  };
+  mixNum(cells.length);
+  mixNum(opts.radiusM);
+  mixNum(opts.beamwidth);
+  mixNum(opts.facingOnly ? 1 : 0);
+  mixNum(opts.sameBandOnly !== false ? 1 : 0);
+  mixNum(opts.ignoreSameSite !== false ? 1 : 0);
+  mixNum(coverageM);
+  mixNum(tileM);
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    mixStr(c.id);
+    mixNum(c.lat);
+    mixNum(c.lon);
+    mixNum(c.azimuth);
+    mixStr(c.site);
+    mixStr(c.band);
+    mixStr(c.cellName);
+  }
+  return `${cells.length}:${h1.toString(36)}:${h2.toString(36)}`;
+}
 
-  const tileArea = tileM * tileM;
-  const pairs = new Map<string, OverlapInfo>();
+/** Builds the Mod3-independent relation graph + shared-tile index once. */
+function buildGeometry(
+  cells: Cell[],
+  opts: ClashOptions,
+  coverageM: number,
+  tileM: number,
+): GeometryModel {
+  const n = cells.length;
+  const beamwidth = opts.beamwidth;
+
+  // Stamp every beam tile once. Keep only tiles touched by at least two cells.
+  const tileMap = new Map<TileKey, number[]>();
+  for (let i = 0; i < n; i++) {
+    for (const key of sectorTiles(cells[i], beamwidth, coverageM, tileM)) {
+      const list = tileMap.get(key);
+      if (list) list.push(i);
+      else tileMap.set(key, [i]);
+    }
+  }
+  const sharedTiles: SharedTile[] = [];
+  const sharedPairs = new Set<number>();
+  for (const [key, idxs] of tileMap) {
+    if (idxs.length < 2) continue;
+    sharedTiles.push({ key: unpackTile(key), idxs });
+    for (let x = 0; x < idxs.length; x++)
+      for (let y = x + 1; y < idxs.length; y++) sharedPairs.add(idxs[x] * n + idxs[y]);
+  }
+
+  const candidates = nearbyPairs(cells, opts.radiusM);
+  const relations: GeoRelation[] = [];
+  for (let p = 0; p < candidates.length; p++) {
+    const [i, j] = candidates[p];
+    const a = cells[i];
+    const b = cells[j];
+    if (a.site === b.site && a.cellName === b.cellName) continue;
+    // Cells on the same physical site are not a real Mod3 neighbour relation.
+    if (opts.ignoreSameSite !== false && a.site === b.site) continue;
+    if (opts.sameBandOnly !== false && a.band !== b.band) continue;
+    const d = distanceMeters(a, b);
+    if (d > opts.radiusM) continue;
+
+    let kind: GeoRelation["kind"] = 0;
+    const tol = beamwidth / 2 + 15;
+    if (
+      d > SAME_AREA_M &&
+      angleDiff(a.azimuth, bearing(a, b)) <= tol &&
+      angleDiff(b.azimuth, bearing(b, a)) <= tol
+    ) {
+      kind = 1;
+    } else if (
+      (d <= SAME_AREA_M || a.site === b.site) &&
+      angleDiff(a.azimuth, b.azimuth) <= beamwidth
+    ) {
+      kind = 2;
+    } else if (sharedPairs.has(i * n + j)) {
+      kind = 3;
+    } else if (d <= 2 * coverageM && beamsOverlap(a, b, beamwidth, coverageM)) {
+      // Footprints cannot meet when the centres are more than 2×coverage apart.
+      kind = 4;
+    }
+    const facing = kind !== 0;
+    if (opts.facingOnly && !facing) continue;
+    relations.push({ i, j, d, key: pairKey(a.id, b.id), kind, facing });
+  }
+
+  return { relations, sharedTiles, candidateCount: candidates.length, tileM };
+}
+
+/** Current geometry model; reused across analyze, re-plan and manual rotations. */
+function getGeometry(cells: Cell[], opts: ClashOptions): GeometryModel {
+  const coverageM = opts.coverageM ?? Math.min(opts.radiusM, 300);
+  const tileM = opts.tileM ?? 30;
+  const key = geometrySignature(cells, opts, coverageM, tileM);
+  if (geometryCache && geometryCache.key === key) return geometryCache.model;
+  const model = buildGeometry(cells, opts, coverageM, tileM);
+  geometryCache = { key, model };
+  return model;
+}
+
+/**
+ * Recomputes clash pair metadata + 3-way groups for the *current* Mod3 plan from
+ * the cached geometry tiles. Same rules/output as the former sharedAreaGroups
+ * first pass, but without rebuilding beams/tiles.
+ */
+function sharedForMod3(
+  geo: GeometryModel,
+  cells: Cell[],
+): { pairInfo: Map<string, OverlapInfo>; groups: ClashGroup[] } {
+  const pairInfo = new Map<string, OverlapInfo>();
+  const groups: ClashGroup[] = [];
+  if (!geo.sharedTiles.length) return { pairInfo, groups };
+  const tileArea = geo.tileM * geo.tileM;
   // signature (sorted member idxs + mod3) -> tiles
   const groupTiles = new Map<string, { idxs: number[]; mod3: number; tiles: string[] }>();
 
-  tiles.forEach((set, tileKey) => {
-    if (set.size < 2) return;
+  for (const tile of geo.sharedTiles) {
     const byMod = new Map<number, number[]>();
-    [...set].forEach((i) => {
+    for (const i of tile.idxs) {
       const m = cells[i].mod3;
-      if (!byMod.has(m)) byMod.set(m, []);
-      byMod.get(m)!.push(i);
-    });
+      const list = byMod.get(m);
+      if (list) list.push(i);
+      else byMod.set(m, [i]);
+    }
     byMod.forEach((group, mod3) => {
       if (group.length < 2) return;
-      const sig = `${mod3}#${[...group].sort((x, y) => x - y).join("-")}`;
-      if (!groupTiles.has(sig)) groupTiles.set(sig, { idxs: group, mod3, tiles: [] });
-      groupTiles.get(sig)!.tiles.push(tileKey);
+      const sig = `${mod3}#${group.join("-")}`;
+      let gt = groupTiles.get(sig);
+      if (!gt) {
+        gt = { idxs: group, mod3, tiles: [] };
+        groupTiles.set(sig, gt);
+      }
+      gt.tiles.push(tile.key);
     });
-  });
+  }
 
-  const groups: ClashGroup[] = [];
   groupTiles.forEach((g, sig) => {
     const members = g.idxs.map((i) => cells[i]);
     const info: ClashGroup = {
@@ -381,7 +563,7 @@ function sharedAreaGroups(
       tileKeys: g.tiles,
       tileCount: g.tiles.length,
       areaM2: g.tiles.length * tileArea,
-      tileM,
+      tileM: geo.tileM,
     };
     if (members.length > 2) groups.push(info);
 
@@ -389,13 +571,13 @@ function sharedAreaGroups(
     for (let x = 0; x < members.length; x++)
       for (let y = x + 1; y < members.length; y++) {
         const key = pairKey(members[x].id, members[y].id);
-        const prev = pairs.get(key);
+        const prev = pairInfo.get(key);
         if (
           !prev ||
           prev.members.length < names.length ||
           (prev.members.length === names.length && prev.tileCount < g.tiles.length)
         )
-          pairs.set(key, {
+          pairInfo.set(key, {
             members: names,
             tileKeys: g.tiles,
             tileCount: g.tiles.length,
@@ -405,45 +587,8 @@ function sharedAreaGroups(
       }
   });
 
-  /**
-   * The clash *relation* must be a property of the geometry, never of the current
-   * plan. Above, `pairs` is filled from Mod3 groups only, so a pair of sectors
-   * whose footprints overlap is reported as "facing" only while both cells happen
-   * to share a Mod3. That let a re-plan create a clash the solver could not see:
-   * the pair was absent from `relationPairs` before the change, then became a
-   * clash afterwards. Record every footprint-sharing pair here regardless of
-   * Mod3 so `relate()` is stable; `analyzeClashes` still filters by Mod3 itself,
-   * so the reported clash list for the current state is unchanged.
-   */
-  tiles.forEach((set, tileKey) => {
-    if (set.size < 2) return;
-    const idxs = [...set].sort((x, y) => x - y);
-    for (let x = 0; x < idxs.length; x++)
-      for (let y = x + 1; y < idxs.length; y++) {
-        const i = idxs[x];
-        const j = idxs[y];
-        if (cells[i].mod3 === cells[j].mod3) continue; // already recorded above
-        const key = pairKey(cells[i].id, cells[j].id);
-        const prev = pairs.get(key);
-        if (!prev) {
-          pairs.set(key, {
-            members: [cells[i].cellName, cells[j].cellName],
-            tileKeys: [tileKey],
-            tileCount: 1,
-            areaM2: tileArea,
-          });
-        } else {
-          prev.tileKeys.push(tileKey);
-          prev.tileCount = prev.tileKeys.length;
-          prev.areaM2 = prev.tileCount * tileArea;
-        }
-      }
-  });
-
-  return {
-    pairs,
-    groups: groups.sort((a, b) => b.members.length - a.members.length || b.areaM2 - a.areaM2),
-  };
+  groups.sort((a, b) => b.members.length - a.members.length || b.areaM2 - a.areaM2);
+  return { pairInfo, groups };
 }
 
 /**
@@ -575,17 +720,14 @@ function nearbyPairs(cells: Cell[], radiusM: number): Array<[number, number]> {
   }
 
   const out: Array<[number, number]> = [];
-  const done = new Set<number>();
   for (let i = 0; i < n; i++) {
     for (let dx = -1; dx <= 1; dx++)
       for (let dy = -1; dy <= 1; dy++) {
         const list = buckets.get(`${gx[i] + dx}:${gy[i] + dy}`);
         if (!list) continue;
         for (const j of list) {
+          // Each bucket is visited once, so no pair can be emitted twice.
           if (j <= i) continue;
-          const id = i * n + j;
-          if (done.has(id)) continue;
-          done.add(id);
           out.push([i, j]);
         }
       }
@@ -603,61 +745,65 @@ export function analyzeClashes(
   opts: ClashOptions,
 ): { clashes: Clash[]; groups: ClashGroup[] } {
   const t0 = now();
-  const coverageM = opts.coverageM ?? Math.min(opts.radiusM, 300);
   const removed = new Set(opts.removedPairs ?? []);
   const added = new Set(opts.addedPairs ?? []);
   const out: Clash[] = [];
   const seen = new Set<string>();
   const byId = new Map(cells.map((c) => [c.id, c]));
-  const { pairs: shared, groups } = sharedAreaGroups(
-    cells,
-    opts.beamwidth,
-    coverageM,
-    opts.tileM ?? 30,
-  );
+  const geo = getGeometry(cells, opts);
+  const { pairInfo, groups } = sharedForMod3(geo, cells);
 
-  const candidates = nearbyPairs(cells, opts.radiusM);
   const n = cells.length;
   lastPerf = {
     cells: n,
     pairsTotal: (n * (n - 1)) / 2,
-    pairsCompared: candidates.length,
-    comparisonsAvoided: Math.max(0, (n * (n - 1)) / 2 - candidates.length),
+    pairsCompared: geo.candidateCount,
+    comparisonsAvoided: Math.max(0, (n * (n - 1)) / 2 - geo.candidateCount),
     analyzeMs: 0,
   };
 
-  for (const [i, j] of candidates) {
-    {
-      const a = cells[i];
-      const b = cells[j];
+  for (let r = 0; r < geo.relations.length; r++) {
+    const rel = geo.relations[r];
+    if (removed.has(rel.key)) continue;
+    const a = cells[rel.i];
+    const b = cells[rel.j];
+    if (a.mod3 !== b.mod3) continue;
+    if (!rel.facing && opts.facingOnly) continue;
 
-      if (a.site === b.site && a.cellName === b.cellName) continue;
-      // Cells on the same physical site are not a real Mod3 neighbour relation.
-      if (opts.ignoreSameSite !== false && a.site === b.site) continue;
-      const key = pairKey(a.id, b.id);
-      if (removed.has(key)) continue;
-      if (opts.sameBandOnly !== false && a.band !== b.band) continue;
-      const d = distanceMeters(a, b);
-      if (d > opts.radiusM) continue;
-      if (a.mod3 !== b.mod3) continue;
-      const info = shared.get(key);
-      const rel = relate(a, b, opts.beamwidth, d, coverageM, info);
-      if (opts.facingOnly && !rel) continue;
-      seen.add(key);
-      out.push({
-        a,
-        b,
-        distanceM: d,
-        type: a.pci === b.pci ? "pci" : "mod3",
-        facing: !!rel,
-        reason: rel?.reason ?? "Within the neighbour search radius",
-        groupMembers: rel?.groupMembers,
-        tileCount: info?.tileCount,
-        tileAreaM2: info?.areaM2,
-        tileKeys: info?.tileKeys,
-        groupId: info?.groupId,
-      });
+    const info = pairInfo.get(rel.key);
+    let reason: string;
+    let groupMembers: string[] | undefined;
+    if (rel.kind === 1) {
+      reason = "Sectors point at each other (back-to-back interference)";
+    } else if (rel.kind === 2) {
+      reason = "Co-sited / co-located sectors covering the same area";
+    } else if (rel.kind === 3) {
+      if (info && info.members.length > 2) {
+        reason = `${info.members.length} same-Mod3 sectors overlap the same area (${info.members.join(", ")})`;
+        groupMembers = info.members;
+      } else {
+        reason = "Beam footprints overlap over the same area";
+      }
+    } else if (rel.kind === 4) {
+      reason = "Beam footprints overlap over the same area";
+    } else {
+      reason = "Within the neighbour search radius";
     }
+
+    seen.add(rel.key);
+    out.push({
+      a,
+      b,
+      distanceM: rel.d,
+      type: a.pci === b.pci ? "pci" : "mod3",
+      facing: rel.facing,
+      reason,
+      groupMembers,
+      tileCount: info?.tileCount,
+      tileAreaM2: info?.areaM2,
+      tileKeys: info?.tileKeys,
+      groupId: info?.groupId,
+    });
   }
 
   added.forEach((key) => {
@@ -708,31 +854,18 @@ export type PciSuggestion = {
  * cells of other sites that are not clashing today.
  */
 export function relationPairs(cells: Cell[], opts: ClashOptions): { a: string; b: string }[] {
-  const coverageM = opts.coverageM ?? Math.min(opts.radiusM, 300);
   const removed = new Set(opts.removedPairs ?? []);
   const added = new Set(opts.addedPairs ?? []);
   const byId = new Map(cells.map((c) => [c.id, c]));
-  const { pairs: shared } = sharedAreaGroups(cells, opts.beamwidth, coverageM, opts.tileM ?? 30);
+  const geo = getGeometry(cells, opts);
   const out: { a: string; b: string }[] = [];
   const seen = new Set<string>();
 
-  for (const [i, j] of nearbyPairs(cells, opts.radiusM)) {
-    {
-      const a = cells[i];
-      const b = cells[j];
-
-      if (a.site === b.site && a.cellName === b.cellName) continue;
-      if (opts.ignoreSameSite !== false && a.site === b.site) continue;
-      const key = pairKey(a.id, b.id);
-      if (removed.has(key)) continue;
-      if (opts.sameBandOnly !== false && a.band !== b.band) continue;
-      const d = distanceMeters(a, b);
-      if (d > opts.radiusM) continue;
-      const rel = relate(a, b, opts.beamwidth, d, coverageM, shared.get(key));
-      if (opts.facingOnly && !rel) continue;
-      seen.add(key);
-      out.push({ a: a.id, b: b.id });
-    }
+  for (let r = 0; r < geo.relations.length; r++) {
+    const rel = geo.relations[r];
+    if (removed.has(rel.key)) continue;
+    seen.add(rel.key);
+    out.push({ a: cells[rel.i].id, b: cells[rel.j].id });
   }
   added.forEach((key) => {
     if (seen.has(key) || removed.has(key)) return;
@@ -1083,6 +1216,181 @@ export function suggestPciPlan(
       }
   }
 
+  // Bounded simulated-annealing refinement over same-site rotations. The
+  // worklist descent above is fast but gets stuck at the first local optimum and
+  // never takes plateau moves. This pass explores such moves (accepting strictly
+  // better or equal states, and occasionally worse ones) while HARD-rejecting
+  // any move that would create a fresh Mod3 clash or move a locked sector. The
+  // best valid state seen is kept, so the no-new-clash guarantee is unchanged.
+  const saCellIdx = new Map<string, number>();
+  for (let i = 0; i < cells.length; i++) saCellIdx.set(cells[i].id, i);
+  type SaEdge = { a: number; b: number; orig: boolean };
+  const saEdges: SaEdge[] = [];
+  for (const p of pairs) {
+    const a = saCellIdx.get(p.a);
+    const b = saCellIdx.get(p.b);
+    if (a == null || b == null || a === b) continue;
+    saEdges.push({ a, b, orig: originalMod3Clash.has(pairKey(p.a, p.b)) });
+  }
+  if (saEdges.length) {
+    const saAdj: number[][] = Array.from({ length: cells.length }, () => []);
+    for (let e = 0; e < saEdges.length; e++) {
+      saAdj[saEdges[e].a].push(e);
+      saAdj[saEdges[e].b].push(e);
+    }
+    const permCache = new Map<number, number[][]>();
+    const permutations = (k: number): number[][] => {
+      const hit = permCache.get(k);
+      if (hit) return hit;
+      const build = (rest: number[], acc: number[]): number[][] =>
+        !rest.length
+          ? [acc]
+          : rest.flatMap((v, i) => build([...rest.slice(0, i), ...rest.slice(i + 1)], [...acc, v]));
+      const out = build(
+        Array.from({ length: k }, (_, i) => i),
+        [],
+      );
+      permCache.set(k, out);
+      return out;
+    };
+
+    type SaSite = { mov: number[]; values: number[]; edges: number[]; perms?: number[][] };
+    const saSites: SaSite[] = [];
+    let maxMov = 0;
+    for (const [, memberIds] of bySite) {
+      const mov: number[] = [];
+      for (const id of memberIds) {
+        const idx = saCellIdx.get(id);
+        if (idx != null && !locked.has(id)) mov.push(idx);
+      }
+      if (mov.length < 2) continue;
+      const edgeSet = new Set<number>();
+      for (const idx of mov) for (const e of saAdj[idx]) edgeSet.add(e);
+      if (!edgeSet.size) continue;
+      const site: SaSite = {
+        mov,
+        values: mov.map((idx) => byId.get(cells[idx].id)!.pci),
+        edges: [...edgeSet],
+      };
+      if (mov.length <= 6) site.perms = permutations(mov.length);
+      maxMov = Math.max(maxMov, mov.length);
+      saSites.push(site);
+    }
+
+    const curPci = cells.map((c) => byId.get(c.id)!.pci);
+    const curMod3 = curPci.map((p) => ((p % 3) + 3) % 3);
+    const evalEdges = (edgeList: number[]): number => {
+      let cost = 0;
+      for (let k = 0; k < edgeList.length; k++) {
+        const e = saEdges[edgeList[k]];
+        const am = curMod3[e.a];
+        const bm = curMod3[e.b];
+        if (am === bm) {
+          if (!e.orig) return -1; // fresh Mod3 clash: forbidden
+          cost += 2;
+        }
+        if (curPci[e.a] === curPci[e.b]) cost += 1;
+      }
+      return cost;
+    };
+
+    let initialCost = 0;
+    {
+      const all = Array.from({ length: saEdges.length }, (_, i) => i);
+      initialCost = evalEdges(all);
+    }
+    if (saSites.length && initialCost > 0) {
+      const seedState = (0x51f15e1d ^ Math.imul(variant + 11, 0x9e3779b1)) >>> 0;
+      let rngState = seedState;
+      const saRand = () => {
+        rngState = (Math.imul(rngState, 1664525) + 1013904223) >>> 0;
+        return rngState / 2 ** 32;
+      };
+      const iters = Math.min(40000, Math.max(8000, saSites.length * 24));
+      const T0 = 1.5;
+      const T1 = 0.05;
+      const cool = Math.pow(T1 / T0, 1 / iters);
+      let T = T0;
+      let curCost = initialCost;
+      let bestCost = initialCost;
+      const bestPci = curPci.slice();
+      const scratch = new Array<number>(Math.max(2, maxMov));
+      const siteCount = saSites.length;
+
+      for (let it = 0; it < iters; it++) {
+        T *= cool;
+        const site = saSites[(saRand() * siteCount) | 0];
+        const mov = site.mov;
+        const k = mov.length;
+        for (let t = 0; t < k; t++) scratch[t] = curPci[mov[t]];
+        const before = evalEdges(site.edges);
+        let changed = false;
+
+        if (site.perms) {
+          const perm = site.perms[(saRand() * site.perms.length) | 0];
+          for (let t = 0; t < k; t++) {
+            const idx = mov[t];
+            const v = site.values[perm[t]];
+            if (curPci[idx] !== v) changed = true;
+            curPci[idx] = v;
+            curMod3[idx] = ((v % 3) + 3) % 3;
+          }
+        } else {
+          const i1 = (saRand() * k) | 0;
+          let i2 = (saRand() * k) | 0;
+          if (i1 === i2) i2 = (i2 + 1) % k;
+          const a = mov[i1];
+          const b = mov[i2];
+          if (curPci[a] !== curPci[b]) {
+            changed = true;
+            const tmp = curPci[a];
+            const tmpM = curMod3[a];
+            curPci[a] = curPci[b];
+            curMod3[a] = curMod3[b];
+            curPci[b] = tmp;
+            curMod3[b] = tmpM;
+          }
+        }
+        if (!changed) continue;
+
+        const after = evalEdges(site.edges);
+        const delta = before < 0 || after < 0 ? Infinity : after - before;
+        const accept = delta !== Infinity && (delta <= 0 || saRand() < Math.exp(-delta / T));
+        if (accept) {
+          curCost += delta;
+          if (curCost < bestCost) {
+            bestCost = curCost;
+            for (let i = 0; i < curPci.length; i++) bestPci[i] = curPci[i];
+          }
+        } else {
+          for (let t = 0; t < k; t++) {
+            const idx = mov[t];
+            curPci[idx] = scratch[t];
+            curMod3[idx] = ((scratch[t] % 3) + 3) % 3;
+          }
+        }
+      }
+
+      // Keep the best-scoring state (not the equal-cost random-walk end state),
+      // so plateau moves do not churn hundreds of extra sectors for no gain.
+      const finalPci = bestPci;
+      for (let i = 0; i < cells.length; i++) {
+        const c = byId.get(cells[i].id);
+        if (!c) continue;
+        const p = finalPci[i];
+        c.pci = p;
+        c.mod3 = ((p % 3) + 3) % 3;
+        const orig = original.get(c.id);
+        if (!orig || c.pci === orig.pci) continue;
+        changed.add(c.id);
+        notes.set(
+          c.id,
+          `Rotate PCI inside site ${c.site}: PCI ${orig.pci} → ${c.pci} (Mod3 ${orig.mod3} → ${c.mod3}) — uses only PCI values already assigned to this site.`,
+        );
+      }
+    }
+  }
+
   // Rotation-only (the default): the plan is finished here. Every site keeps
   // exactly the PCI values it already had, they are only re-dealt between its
   // own sectors, so no new PCI value is ever introduced anywhere in the network.
@@ -1143,6 +1451,15 @@ export function suggestPciPlan(
       if (!conflicted) continue;
 
       const { origMod3, freshMod3, pciCount } = tallies(id);
+      // In a valid plan the cell has no fresh clash on its current Mod3. A new
+      // Mod3 class can be used only if every neighbour already on that class was
+      // originally clashing with this cell (otherwise it would be a fresh clash).
+      // When all three classes are blocked, no single-cell assignment is legal —
+      // skip the 0–503 scan entirely (this is the common dense-network case).
+      const m0 = freshMod3[0] === 0;
+      const m1 = freshMod3[1] === 0;
+      const m2 = freshMod3[2] === 0;
+      if (!m0 && !m1 && !m2) continue;
       const costFor = (pci: number) => {
         const m = ((pci % 3) + 3) % 3;
         return 2 * origMod3[m] + NEW_CLASH_PENALTY * freshMod3[m] + (pciCount.get(pci) ?? 0);
@@ -1159,6 +1476,8 @@ export function suggestPciPlan(
       let best: { pci: number; improvement: number } | null = null;
       for (let pci = 0; pci <= 503; pci++) {
         if (pci === cell.pci || usedAtSite.has(pci)) continue;
+        const m = ((pci % 3) + 3) % 3;
+        if (freshMod3[m] > 0) continue;
         const improvement = currentCost - costFor(pci);
         if (improvement <= 0) continue;
         if (
@@ -1208,103 +1527,144 @@ export function suggestPciPlan(
    * conflict when the only winning move is a two-sector exchange — the classic
    * local minimum. Both endpoints of every remaining conflict (and their direct
    * neighbours, which are what block a single change) are considered.
+   *
+   * Implemented on a compact edge/adjacency index with reusable scratch arrays:
+   * scoring a swap touches only the edges incident to its two sectors, and an
+   * invalid (fresh-clash) swap is rejected immediately.
    */
-  const pairScore = (p: { a: string; b: string }) => {
-    const a = byId.get(p.a);
-    const b = byId.get(p.b);
-    if (!a || !b) return 0;
-    const mod3Cost =
-      a.mod3 === b.mod3 ? (originalMod3Clash.has(pairKey(p.a, p.b)) ? 2 : NEW_CLASH_PENALTY) : 0;
-    return mod3Cost + (a.pci === b.pci ? 1 : 0);
-  };
-  const scoreOf = (list: Iterable<{ a: string; b: string }>) => {
-    let n = 0;
-    for (const p of list) n += pairScore(p);
-    return n;
-  };
-  const touchedBy = (id: string, into: Set<{ a: string; b: string }>) => {
-    for (const p of pairsOf.get(id) ?? []) into.add(p);
+  const swapIdx = new Map<string, number>();
+  for (let i = 0; i < cells.length; i++) swapIdx.set(cells[i].id, i);
+  type SwapEdge = { a: number; b: number; orig: boolean };
+  const swapEdges: SwapEdge[] = [];
+  for (const p of pairs) {
+    const a = swapIdx.get(p.a);
+    const b = swapIdx.get(p.b);
+    if (a == null || b == null || a === b) continue;
+    swapEdges.push({ a, b, orig: originalMod3Clash.has(pairKey(p.a, p.b)) });
+  }
+  const swapPci = cells.map((c) => byId.get(c.id)!.pci);
+  const swapMod3 = swapPci.map((p) => ((p % 3) + 3) % 3);
+  const swapAdj: number[][] = Array.from({ length: cells.length }, () => []);
+  for (let e = 0; e < swapEdges.length; e++) {
+    swapAdj[swapEdges[e].a].push(e);
+    swapAdj[swapEdges[e].b].push(e);
+  }
+  const edgeMark = new Int32Array(swapEdges.length);
+  let edgeStamp = 0;
+  const affectedEdges: number[] = [];
+  const evalSwapEdges = (): number => {
+    let cost = 0;
+    for (let i = 0; i < affectedEdges.length; i++) {
+      const e = swapEdges[affectedEdges[i]];
+      const sameMod3 = swapMod3[e.a] === swapMod3[e.b];
+      if (sameMod3) {
+        if (!e.orig) return -1; // fresh Mod3 clash
+        cost += 2;
+      }
+      if (swapPci[e.a] === swapPci[e.b]) cost += 1;
+    }
+    return cost;
   };
 
-  const SWAP_EVAL_LIMIT = 400_000;
-  const maxSwaps = Math.min(200, 15 + cells.length);
+  const SWAP_EVAL_LIMIT = 600_000;
+  const maxSwaps = Math.min(300, 30 + cells.length);
   let swapEvals = 0;
   let swaps = 0;
 
-  while (swaps < maxSwaps && swapEvals < SWAP_EVAL_LIMIT) {
-    const open: { a: string; b: string }[] = [];
-    for (const p of pairs) {
-      if (open.length >= 240) break;
-      if (conflicting(byId.get(p.a)!, byId.get(p.b)!)) open.push(p);
+  while (swaps < maxSwaps && swapEvals < SWAP_EVAL_LIMIT && swapEdges.length) {
+    const open: number[] = [];
+    for (let e = 0; e < swapEdges.length && open.length < 400; e++) {
+      const edge = swapEdges[e];
+      if (swapMod3[edge.a] === swapMod3[edge.b] || swapPci[edge.a] === swapPci[edge.b])
+        open.push(e);
     }
     if (!open.length) break;
 
-    let best: { u: string; v: string; gain: number } | null = null;
-    const tried = new Set<string>();
-    outer: for (const p of open) {
-      for (const u of [p.a, p.b]) {
+    let best: { u: number; v: number; gain: number } | null = null;
+    const tried = new Set<number>();
+    const nCells = cells.length;
+    outer: for (let oi = 0; oi < open.length; oi++) {
+      const edge = swapEdges[open[oi]];
+      for (let side = 0; side < 2; side++) {
+        const u = side === 0 ? edge.a : edge.b;
         let checked = 0;
-        for (const v of neighbours.get(u) ?? []) {
+        for (const e2 of swapAdj[u]) {
+          const v = swapEdges[e2].a === u ? swapEdges[e2].b : swapEdges[e2].a;
           if (v === u) continue;
-          if (++checked > 24) break;
-          const pairId = u < v ? `${u}|${v}` : `${v}|${u}`;
+          if (++checked > 32) break;
+          const lo = u < v ? u : v;
+          const hi = u < v ? v : u;
+          const pairId = lo * nCells + hi;
           if (tried.has(pairId)) continue;
           tried.add(pairId);
-          const cu = byId.get(u);
-          const cv = byId.get(v);
-          if (!cu || !cv || cu.pci === cv.pci || locked.has(u) || locked.has(v)) continue;
+          if (locked.has(cells[u].id) || locked.has(cells[v].id)) continue;
+          if (swapPci[u] === swapPci[v]) continue;
 
-          const touched = new Set<{ a: string; b: string }>();
-          touchedBy(u, touched);
-          touchedBy(v, touched);
-          const before = scoreOf(touched);
+          // Collect the union of edges incident to u and v without allocating.
+          edgeStamp++;
+          affectedEdges.length = 0;
+          for (const e of swapAdj[u]) {
+            if (edgeMark[e] !== edgeStamp) {
+              edgeMark[e] = edgeStamp;
+              affectedEdges.push(e);
+            }
+          }
+          for (const e of swapAdj[v]) {
+            if (edgeMark[e] !== edgeStamp) {
+              edgeMark[e] = edgeStamp;
+              affectedEdges.push(e);
+            }
+          }
 
-          const up = cu.pci;
-          const vp = cv.pci;
-          cu.pci = vp;
-          cu.mod3 = ((vp % 3) + 3) % 3;
-          cv.pci = up;
-          cv.mod3 = ((up % 3) + 3) % 3;
-          const after = scoreOf(touched);
-          cu.pci = up;
-          cu.mod3 = ((up % 3) + 3) % 3;
-          cv.pci = vp;
-          cv.mod3 = ((vp % 3) + 3) % 3;
+          const before = evalSwapEdges();
+          const up = swapPci[u];
+          const vp = swapPci[v];
+          swapPci[u] = vp;
+          swapMod3[u] = ((vp % 3) + 3) % 3;
+          swapPci[v] = up;
+          swapMod3[v] = ((up % 3) + 3) % 3;
+          const after = evalSwapEdges();
+          swapPci[u] = up;
+          swapMod3[u] = ((up % 3) + 3) % 3;
+          swapPci[v] = vp;
+          swapMod3[v] = ((vp % 3) + 3) % 3;
 
-          swapEvals += touched.size;
+          swapEvals += affectedEdges.length;
           if (swapEvals > SWAP_EVAL_LIMIT) break outer;
-          if (
-            variant === 0
-              ? before - after > (best?.gain ?? 0)
-              : before - after > 0 && before - after >= (best?.gain ?? 0)
-          )
-            best = { u, v, gain: before - after };
+          if (before < 0 || after < 0) continue;
+          const gain = before - after;
+          if (variant === 0 ? gain > (best?.gain ?? 0) : gain > 0 && gain >= (best?.gain ?? 0))
+            best = { u, v, gain };
         }
       }
     }
     if (!best) break;
 
-    const cu = byId.get(best.u)!;
-    const cv = byId.get(best.v)!;
-    const up = cu.pci;
-    const vp = cv.pci;
-    cu.pci = vp;
-    cu.mod3 = ((vp % 3) + 3) % 3;
-    cv.pci = up;
-    cv.mod3 = ((up % 3) + 3) % 3;
+    const cu = byId.get(cells[best.u].id)!;
+    const cv = byId.get(cells[best.v].id)!;
+    const up = swapPci[best.u];
+    const vp = swapPci[best.v];
+    swapPci[best.u] = vp;
+    swapMod3[best.u] = ((vp % 3) + 3) % 3;
+    swapPci[best.v] = up;
+    swapMod3[best.v] = ((up % 3) + 3) % 3;
+    cu.pci = swapPci[best.u];
+    cu.mod3 = swapMod3[best.u];
+    cv.pci = swapPci[best.v];
+    cv.mod3 = swapMod3[best.v];
     swaps++;
-    const swapped: Array<[Cell, number]> = [
-      [cu, up],
-      [cv, vp],
+    const swapped: Array<[Cell, number, number]> = [
+      [cu, up, cu.pci],
+      [cv, vp, cv.pci],
     ];
-    swapped.forEach(([cell, from]) => {
+    swapped.forEach(([cell, from, to]) => {
       const orig = original.get(cell.id);
       if (!orig) return;
       changed.add(cell.id);
       const fromMod3 = ((from % 3) + 3) % 3;
       notes.set(
         cell.id,
-        `Swap PCIs between interfering sectors: ${cell.cellName} PCI ${from} → ${cell.pci} (Mod3 ${fromMod3} → ${cell.mod3}). Changing both sectors together removes a conflict that no single-sector change could fix.`,
+        `Swap PCIs between interfering sectors: ${cell.cellName} PCI ${from} → ${to} (Mod3 ${fromMod3} → ${((to % 3) + 3) % 3}). Changing both sectors together removes a conflict that no single-sector change could fix.`,
       );
     });
   }
