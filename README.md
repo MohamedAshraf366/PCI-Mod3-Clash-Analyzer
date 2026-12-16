@@ -260,7 +260,10 @@ npm run format
 6. Review the suggested re-plan in **Step 6** (use **Find another solution** to
    re-rotate the cells into a different valid plan).
 7. Check the after-solve map in **Step 7** — rotate individual sites manually
-   there if you want, with clashes recalculated after every rotation.
+   there if you want, with clashes recalculated after every rotation. Rows with
+   manual changes are tinted and marked _Manually rotated_; each row's
+   **Reset** restores only that site to the solver plan, while the header
+   **Reset to solver plan** button cancels every manual rotation at once.
 8. Export the plan (CSV / PDF / KML) and the after-solve site table.
 
 ---
