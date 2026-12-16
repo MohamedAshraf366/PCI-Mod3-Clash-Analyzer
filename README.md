@@ -102,7 +102,8 @@ Everything runs **entirely in the browser** — no server, no data upload.
   PCI and Mod3, plus the action that moved it — site rotation, safe PCI
   assignment, PCI swap, or manual Step 7 site rotation. Rotated sites are also
   summarised per cell above the table, manual Step 7 rotations are itemised per
-  cell, and both the CSV and PDF exports include the action and change details
+  cell (each click with the before/after PCI and Mod3 of every affected sector),
+  and both the CSV and PDF exports include the action and change details
 - **No-new-clash guarantee**: a pair that did not already clash can never be
   made to clash, so the after-solve links are always a subset of the before ones
 - Worklist hill-climbing plus a bounded simulated-annealing refinement for
@@ -132,11 +133,14 @@ Everything runs **entirely in the browser** — no server, no data upload.
 
 ### Exports
 
-- **PCI re-plan CSV** (`pci_replan.csv`)
+- **PCI re-plan CSV** (`pci_replan.csv`) — site, sector, band, old/new PCI,
+  old/new Mod3, action (site rotation / safe PCI assignment / PCI swap / manual
+  site rotation), rotation/change details, clashes and conflicts
 - **Clashes CSV** (`mod3_clashes.csv`) with reason, group, tiles, shared area
 - **Overlap groups CSV** (`mod3_overlap_groups.csv`)
 - **Full resolved site table CSV** (`sites_after_mod3_resolve.csv`)
-- **PDF report** (`mod3_clash_report.pdf`) — clashes, groups, and re-plan
+- **PDF report** (`mod3_clash_report.pdf`) — clashes, groups, and the re-plan
+  table with before/after PCI, action and per-cell rotation details
 - **KML for Google Earth** (`mod3_clash_analysis.kml`) — sector polygons with
   resolved PCIs, the clash links exactly as drawn on the map (colours, width,
   manual links), and a separate folder of links remaining after the solve
@@ -330,11 +334,15 @@ src/
    (rotation-only by default; lowest-conflict 0–503 PCIs and cross-site swaps
    only when that toggle is off), skipping Step 5 locked sectors and always
    re-scoring every neighbour relation so no new clash is introduced, then
-   refine with a bounded no-new-clash simulated-annealing pass.
-   Alternative plans re-rotate with a different seeded order.
-6. **Re-analyse** the resolved cells and present before/after maps, tables,
-   and exports — with optional manual per-site rotation in Step 7, recalculated
-   after every rotation.
+   refine with a bounded no-new-clash simulated-annealing pass. Alternative
+   plans re-rotate with a different seeded order. Every moved cell is tagged
+   with its action (site rotation / safe PCI assignment / PCI swap) and its
+   before → after PCI and Mod3 for Step 6.
+6. **Review & adjust**: Step 6 shows the suggested re-plan with per-cell
+   before/after PCI, site rotation summaries and any manual Step 7 rotation
+   log; Step 7 recalculates clashes after every manual site rotation.
+7. **Re-analyse** the resolved cells and present before/after maps, tables,
+   and exports — including per-cell rotation details in the PCI plan CSV/PDF.
 
 ---
 
